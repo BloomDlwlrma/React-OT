@@ -72,6 +72,9 @@ class PotentialModule(LightningModule):
         self.MAEEval = MeanAbsoluteError()
         self.MAPEEval = MeanAbsolutePercentageError()
         self.cosineEval = CosineSimilarity(reduction="mean")
+        # Per-epoch output buffers consumed by the PL 2.x *_epoch_end hooks.
+        self._val_step_outputs = []
+        self._test_step_outputs = []
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(
@@ -180,12 +183,20 @@ class PotentialModule(LightningModule):
         return info_prefix
 
     def validation_step(self, batch, batch_idx, *args):
-        return self._shared_eval(batch, batch_idx, "val", *args)
+        info_prefix = self._shared_eval(batch, batch_idx, "val", *args)
+        self._val_step_outputs.append(info_prefix)
+        return info_prefix
 
     def test_step(self, batch, batch_idx, *args):
-        return self._shared_eval(batch, batch_idx, "test", *args)
+        info_prefix = self._shared_eval(batch, batch_idx, "test", *args)
+        self._test_step_outputs.append(info_prefix)
+        return info_prefix
 
-    def validation_epoch_end(self, val_step_outputs):
+    def on_validation_epoch_end(self):
+        val_step_outputs = self._val_step_outputs
+        self._val_step_outputs = []
+        if not val_step_outputs:
+            return
         val_epoch_metrics = average_over_batch_metrics(val_step_outputs)
         if self.trainer.is_global_zero:
             pretty_print(self.current_epoch, val_epoch_metrics, prefix="val")
@@ -193,12 +204,23 @@ class PotentialModule(LightningModule):
         for k, v in val_epoch_metrics.items():
             self.log(k, v, sync_dist=True)
 
+    def on_test_epoch_end(self):
+        test_step_outputs = self._test_step_outputs
+        self._test_step_outputs = []
+        if not test_step_outputs:
+            return
+        test_epoch_metrics = average_over_batch_metrics(test_step_outputs)
+        if self.trainer.is_global_zero:
+            pretty_print(self.current_epoch, test_epoch_metrics, prefix="test")
+        test_epoch_metrics.update({"epoch": self.current_epoch})
+        for k, v in test_epoch_metrics.items():
+            self.log(k, v, sync_dist=True)
+
     def configure_gradient_clipping(
         self,
         optimizer,
-        optimizer_idx,
-        gradient_clip_val,
-        gradient_clip_algorithm
+        gradient_clip_val=None,
+        gradient_clip_algorithm=None,
     ):
 
         if not self.clip_grad:

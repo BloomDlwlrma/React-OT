@@ -1,4 +1,5 @@
 from typing import List
+import math
 import numpy as np
 
 from pymatgen.core import Molecule
@@ -30,7 +31,7 @@ def rmsd_core(mol1, mol2, threshold=0.5, same_order=False):
         return rmsd
     total_permutations = 1
     for c in count:
-        total_permutations *= np.math.factorial(c)  # type: ignore
+        total_permutations *= math.factorial(c)
     if total_permutations < 1e4:
         bfm = BruteForceOrderMatcher(mol1)
         _, rmsd = bfm.fit(mol2)

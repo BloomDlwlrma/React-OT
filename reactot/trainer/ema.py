@@ -75,8 +75,14 @@ class EMACallback(Callback):
     If `use_ema_weights`, then the ema parameters of the network is set after training end.
     """
 
-    def __init__(self, pl_module, decay=1e-4, use_ema_weights: bool = True):
-        self.decay = 1. - decay  # due to the different defition of `decay`
+    def __init__(self, pl_module, decay=0.9999, use_ema_weights: bool = True):
+        # `decay` is the standard EMA decay (weight kept on the old EMA):
+        #   ema_new = decay * ema_old + (1 - decay) * model
+        # It is passed straight to ModelEmaV2. (Historically this did
+        # `self.decay = 1. - decay`, which inverted a caller-supplied
+        # `ema_decay=0.999` into an effective decay of 0.001, so the EMA
+        # tracked the live weights almost immediately.)
+        self.decay = decay
         self.ema = None
         self.use_ema_weights = use_ema_weights
         self.ema = ModelEmaV2(pl_module, decay=self.decay, device=None)
@@ -94,8 +100,9 @@ class EMACallback(Callback):
 
     def on_validation_epoch_start(self, trainer, pl_module):
         "do validation using the stored parameters"
-        # save original parameters before replacing with EMA version
-        self.store(pl_module.parameters())
+        # Validation can be disabled mid-run; never index an unset buffer.
+        if getattr(self, "collected_params", None) is None:
+            self.store(pl_module.parameters())
 
         # update the LightningModule with the EMA weights
         # ~ Copy EMA parameters to LightningModule
@@ -103,7 +110,9 @@ class EMACallback(Callback):
 
     def on_validation_end(self, trainer, pl_module):
         "Restore original parameters to resume training later"
-        self.restore(pl_module.parameters())
+        if getattr(self, "collected_params", None) is not None:
+            self.restore(pl_module.parameters())
+            self.collected_params = None
 
     def on_train_end(self, trainer, pl_module):
         # update the LightningModule with the EMA weights
