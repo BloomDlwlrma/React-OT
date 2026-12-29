@@ -1,9 +1,10 @@
 import warnings
 from typing import Iterator, List, Optional
 
+import numpy as np
 import torch
 
-from torch.utils.data import Dataset, RandomSampler
+from torch.utils.data import Dataset, RandomSampler, SequentialSampler
 from torch.utils.data.sampler import Sampler, BatchSampler
 from torch.utils.data.distributed import DistributedSampler
 
@@ -43,14 +44,14 @@ class DynamicBatchSampler(Sampler):
             it is be ambiguous. (default: :obj:`None`)
     """
     def __init__(
-        self, 
+        self,
         dataset: Dataset,
-        max_num: int, 
+        max_num: int,
         mode: str = 'node',
-        shuffle: bool = False, 
+        shuffle: bool = False,
         skip_too_big: bool = False,
         num_steps: Optional[int] = None,
-        drop_last: bool = True,
+        drop_last: Optional[bool] = None,
         max_batch: Optional[int] = None,
         ddp: bool = False,
         **kwargs
@@ -58,15 +59,26 @@ class DynamicBatchSampler(Sampler):
         if not isinstance(max_num, int) or max_num <= 0:
             raise ValueError(f"`max_num` should be a positive integer value "
                              "(got {max_num}).")
-        self.mode_avail =  ['node', 'node^2']
+        self.mode_avail =  ['node', 'node^2', 'edge']
         self.mode_calc_map = {
             "node": self.node_calc,
             "node^2": self.node_square_calc,
+            "edge": self.edge_calc,
         }
-        
+
         if not mode in self.mode_avail:
-            raise ValueError(f"mode {self.mode} is not available.")
+            raise ValueError(f"mode {mode} is not available.")
         self.mode_calc = self.mode_calc_map[mode]
+        if drop_last is None:
+            # Edge mode must visit every reaction exactly once per epoch (the
+            # last partial batch is kept); upstream node/node^2 keeps its
+            # original drop_last=True behaviour.
+            drop_last = False if mode == "edge" else True
+        self.edge_counts = None
+        if mode == "edge":
+            if dataset is None:
+                raise ValueError("mode='edge' requires a dataset exposing edge counts")
+            self.edge_counts = self._resolve_edge_counts(dataset)
 
         if num_steps is None:
             num_steps = len(dataset)
@@ -80,20 +92,91 @@ class DynamicBatchSampler(Sampler):
         self.num_steps = num_steps
         self.drop_last = drop_last
         self.max_batch = max_batch
-        if not ddp:
-            self.sampler = RandomSampler(
-                dataset, 
-                generator=torch.Generator().manual_seed(42),
-            )
-        else:
+        if ddp:
             self.sampler = DistributedSampler(
                 dataset, shuffle=shuffle, seed=42,
             )
-        
+        elif shuffle:
+            self.sampler = RandomSampler(
+                dataset,
+                generator=torch.Generator().manual_seed(42),
+            )
+        else:
+            # validation / test must be sequential and deterministic
+            self.sampler = SequentialSampler(dataset)
+
         self.batch_size = self.max_num // 400
-        if self.max_batch is None:
+        if self.max_batch is None and mode != "edge":
+            # Upstream node/node^2 heuristic: assume ~400 nodes per sample.
+            # In edge mode the budget is in directed edges (not nodes), so the
+            # node-based heuristic would cap an epoch at ~7 micro batches; leave
+            # max_batch as None (iterate the whole dataset once per epoch).
             self.max_batch = len(dataset) // self.batch_size
-        
+
+    def _edge_packed_batches(self) -> List[List[int]]:
+        """Materialize the exact packed batches the iterator yields (edge mode).
+
+        Uses the same order (``self.sampler``) and the same greedy packing as
+        :meth:`__iter__`, so ``len(list(sampler)) == len(sampler)``. Cached per
+        sampler instance (the order is deterministic: seed 42 for shuffle, or
+        sequential for val/test).
+        """
+        if getattr(self, "_packed_cache", None) is None:
+            self._packed_cache = list(self._iter_edge_batches())
+        return self._packed_cache
+
+    def _iter_edge_batches(self) -> Iterator[List[int]]:
+        """Edge-mode greedy packing shared by ``__iter__`` and ``__len__``."""
+        batch: List[int] = []
+        batch_n = 0
+        num_batch = 0
+        for idx in self.sampler:
+            if self.edge_counts is None:
+                raise ValueError("edge mode requires per-sample edge counts (dataset.edge_counts)")
+            n = int(self.edge_counts[idx])
+            if len(batch) and batch_n + n > self.max_num:
+                yield batch
+                batch = []
+                batch_n = 0
+                num_batch += 1
+                if (self.max_batch is not None) and (num_batch > self.max_batch):
+                    return
+            if n > self.max_num:
+                if self.skip_too_big:
+                    continue
+                warnings.warn(
+                    f"Size of data sample at index {idx} is larger than"
+                    f"{self.max_num} at {self.mode}s (got {n})."
+                    "This warning suugests that some systems you have does"
+                    "not fit in one GPU."
+                )
+            batch.append(idx)
+            batch_n += n
+        if not self.drop_last and len(batch):
+            yield batch
+
+    def __len__(self):
+        if self.mode == "edge" and self.max_batch is None:
+            # Exact packed batch count (NOT an estimate): PyTorch Lightning
+            # truncates an epoch at ``len(dataloader) == len(batch_sampler)``,
+            # so an underestimate would silently skip reactions every epoch.
+            return len(self._edge_packed_batches())
+        if self.max_batch is not None:
+            return self.max_batch
+        return max(1, len(self.sampler) // max(1, int(self.batch_size)))
+
+    @staticmethod
+    def _resolve_edge_counts(dataset):
+        """Per-index directed edge counts for ``mode='edge'``."""
+        if hasattr(dataset, "edge_counts"):
+            return dataset.edge_counts
+        if hasattr(dataset, "base"):
+            raise ValueError("edge mode requires dataset.edge_counts (use the BH graph sampler hook)")
+        return None
+
+    def edge_calc(self, x):
+        return int(x)
+
     @staticmethod
     def node_calc(x):
         return x
@@ -103,6 +186,12 @@ class DynamicBatchSampler(Sampler):
         return x ** 2
 
     def __iter__(self) -> Iterator[List[int]]:
+        if self.mode == "edge":
+            # Yield exactly the packed batches counted by __len__ (cached; the
+            # order is deterministic per sampler instance).
+            for batch in self._edge_packed_batches():
+                yield list(batch)
+            return
         batch: List[int] = []
         batch_n = 0
         num_batch = 0
@@ -117,11 +206,11 @@ class DynamicBatchSampler(Sampler):
                 batch = []
                 batch_n = 0
                 num_batch += 1
-            
+
                 if (self.max_batch is not None) \
                     and (num_batch > self.max_batch):
-                    break 
-                
+                    break
+
             if n > self.max_num:
                 if self.skip_too_big:
                     continue
@@ -134,9 +223,6 @@ class DynamicBatchSampler(Sampler):
                     )
             batch.append(idx)
             batch_n += n
-        
+
         if not self.drop_last and len(batch):
             yield batch
-
-    def __len__(self) -> int:
-        return self.max_batch

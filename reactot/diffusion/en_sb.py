@@ -26,6 +26,18 @@ def compute_scaled_err(x, y):
     return torch.mean(torch.abs((x - y) / max_y))
 
 
+class _SampleOpt:
+    """Fallback sampling options for ``EnSB.sample`` (upstream ``opt`` shim)."""
+
+    solver = "ddpm"
+    method = "midpoint"
+    atol = 1e-2
+    rtol = 1e-2
+
+
+_DEFAULT_SAMPLE_OPT = _SampleOpt()
+
+
 
 class EnSB(nn.Module):
     """
@@ -46,6 +58,7 @@ class EnSB(nn.Module):
         sigma: float = 0.0,
         ts_guess: bool = False,
         idx: int = 1,
+        graph_config: Optional[Dict] = None,
     ):
         super().__init__()
         assert loss_type in {"vlb", "l2"}
@@ -57,6 +70,9 @@ class EnSB(nn.Module):
         self.loss_type = loss_type
         self.pos_only = pos_only
         self.fixed_idx = fixed_idx or []
+        self.graph_config = graph_config
+        self._opt = None
+        self.graph_build_count = 0
 
         self.pos_dim = dynamics.pos_dim
         self.node_nfs = dynamics.node_nfs
@@ -81,12 +97,52 @@ class EnSB(nn.Module):
             pass
 
     # ------ FORWARD PASS ------
+    def _build_graph(
+        self,
+        representations: List[Dict],
+        fragments_masks: List[Tensor],
+        combined_mask: Tensor,
+        n_frag_switch: Tensor,
+    ):
+        """Return ``(edge_index, subgraph_mask)`` for this batch.
+
+        ``graph_config is None`` reproduces the vanilla dense graph
+        (``9N^2 - 3N`` directed edges). Otherwise the aligned sparse
+        three-fragment graph of :mod:`reactot.utils.sparse_graph` is built. For
+        the sparse graph the TS fragment's intra-fragment edges use the known
+        midpoint prior ``(r_pos + p_pos) / 2`` (never the target ``ts_pos``), so
+        the graph at training time is identical to the graph at inference time
+        and cannot leak the hidden target.
+        """
+        if self.graph_config is None:
+            edge_index = get_edges_index(combined_mask, remove_self_edge=True)
+            subgraph_mask = get_subgraph_mask(edge_index, n_frag_switch)
+            return edge_index, subgraph_mask
+        from reactot.utils.sparse_graph import build_aligned_three_fragment_graph
+
+        sizes = torch.stack([repr_["size"] for repr_ in representations], dim=1)  # [B, 3]
+        r_pos = representations[0]["pos"]
+        p_pos = representations[2]["pos"]
+        ts_structure_pos = 0.5 * (r_pos + p_pos)
+        graph = build_aligned_three_fragment_graph(
+            fragment_positions=[r_pos, ts_structure_pos, p_pos],
+            sizes=sizes,
+            graph_config=self.graph_config,
+        )
+        self.graph_build_count += 1
+        return graph["edge_index"], graph["subgraph_mask"]
+
+    def careful_opt(self):
+        """Schedule/integrator options for ``sample`` (``self.opt`` with fallback)."""
+        return getattr(self, "_opt", None) or getattr(self, "opt", None) or _DEFAULT_SAMPLE_OPT
+
     def sample_batch(
         self,
         representations,
         conditions,
         return_timesteps: bool = False,
         training: bool = False,
+        prebuilt_graph=None,
     ):
         # representations: List[Dict]
 
@@ -196,10 +252,31 @@ class EnSB(nn.Module):
         # fragments_nodes: [R:[sample0,1,2,3], P:[sample0,1,2,3]]
         fragments_masks = [get_mask_for_frag(natm_nodes) for natm_nodes in fragments_nodes] # indices of sample in batch
         combined_mask = torch.cat(fragments_masks)
-        edge_index = get_edges_index(combined_mask, remove_self_edge=True) # each atom links to other atoms in the moleculars of fragments
-        # ts_edge_index = get_edges_index(fragments_masks[1], remove_self_edge=True)
         n_frag_switch = get_n_frag_switch(fragments_nodes) # 0:R, 1:P
-        subgraph_mask = get_subgraph_mask(edge_index, n_frag_switch) # 1: edge from same fragment, otherwise 0
+        # NOTE (sparse arms): the graph uses a structure-only copy of the
+        # representations built from the *known* midpoint prior for TS, never
+        # the target ts_pos. ``representations`` here are the un-normalized
+        # fragment dicts passed to the model (R/P fixed, TS replaced by xt).
+        if prebuilt_graph is not None:
+            edge_index, subgraph_mask = prebuilt_graph
+        elif self.graph_config is not None:
+            # Build structure-only graph from the fixed R and P fragments.
+            # ``representations`` may already be normalized (EnSB.forward
+            # normalizes before calling sample_batch), so rescale positions
+            # by norm_values[0] before building the graph.
+            pos_norm = float(self.norm_values[0])
+            bias_norm = float(self.norm_biases[0])
+            def _unnorm(pos):
+                return pos * pos_norm + bias_norm
+            graph_reprs = [
+                {"size": representations[0]["size"], "pos": _unnorm(r_pos)},
+                {"size": representations[1]["size"], "pos": _unnorm((r_pos + p_pos) / 2.0)},
+                {"size": representations[2]["size"], "pos": _unnorm(p_pos)},
+            ]
+            edge_index, subgraph_mask = self._build_graph(graph_reprs, fragments_masks, combined_mask, n_frag_switch)
+        else:
+            edge_index = get_edges_index(combined_mask, remove_self_edge=True) # each atom links to other atoms in the moleculars of fragments
+            subgraph_mask = get_subgraph_mask(edge_index, n_frag_switch) # 1: edge from same fragment, otherwise 0
         cond["edge_index"] = edge_index
         cond["subgraph_mask"] = subgraph_mask
         cond["ts_mask"] = fragments_masks[self.idx]
@@ -268,11 +345,27 @@ class EnSB(nn.Module):
         """
         num_sample = representations[0]["size"].size(0)
         device = representations[0]["pos"].device
+        # The graph must be built from the *un-normalized* R/P coordinates.
+        # EnSB.forward normalizes representations in place below; for the
+        # sparse graph we need the raw R/P positions (normalizer defaults are
+        # identity (1,1,1)/(0,0,0), but do not rely on that).
+        raw_r_pos = representations[0]["pos"] * float(self.norm_values[0]) + float(self.norm_biases[0])
+        raw_p_pos = representations[2]["pos"] * float(self.norm_values[0]) + float(self.norm_biases[0])
         masks = [repre["mask"] for repre in representations]
         combined_mask = torch.cat(masks)
-        edge_index = get_edges_index(combined_mask, remove_self_edge=True)
         fragments_nodes = [repr["size"] for repr in representations]
         n_frag_switch = get_n_frag_switch(fragments_nodes)
+        if self.graph_config is None:
+            edge_index = get_edges_index(combined_mask, remove_self_edge=True)
+            subgraph_mask = get_subgraph_mask(edge_index, n_frag_switch)
+        else:
+            graph_reprs = [
+                {"size": representations[0]["size"], "pos": raw_r_pos},
+                {"size": representations[1]["size"], "pos": 0.5 * (raw_r_pos + raw_p_pos)},
+                {"size": representations[2]["size"], "pos": raw_p_pos},
+            ]
+            graph_masks = [get_mask_for_frag(natm_nodes) for natm_nodes in fragments_nodes]
+            edge_index, subgraph_mask = self._build_graph(graph_reprs, graph_masks, combined_mask, n_frag_switch)
 
         # Normalize data, take into account volume change in x.
         representations = self.normalizer.normalize(representations)
@@ -287,7 +380,8 @@ class EnSB(nn.Module):
         t = t_int / self.T
 
         x0, x1, cond, x0_size, x0_other = self.sample_batch(
-            representations, conditions, return_timesteps=False, training=True)
+            representations, conditions, return_timesteps=False, training=True,
+            prebuilt_graph=(edge_index, subgraph_mask))
 
         timestep = torch.repeat_interleave(t_int, x0_size)
         timestep = self.schedule.inflate_batch_array(
@@ -318,12 +412,17 @@ class EnSB(nn.Module):
         # xh_t[2][:, : self.pos_dim] = xt_p.to(xt.device)
 
         # Neural net prediction.
-        cond = conditions["condition"] if self.ts_guess else conditions
+        # ``conditions`` may be a plain condition tensor (vanilla dense path) or
+        # a dict whose ``"condition"`` entry is the (B, condition_nf) tensor
+        # (BH adapter collate, which also carries reaction ids / metadata).
+        cond_tensor = conditions["condition"] if isinstance(conditions, dict) else conditions
+        cond = cond_tensor
+        # Scalar conditioning vector used inside the dynamics for both paths.
         net_eps_xh, _ = self.dynamics(
             xh=xh_t,
             edge_index=edge_index,
             t=t,
-            conditions=cond,
+            conditions=cond_tensor,
             n_frag_switch=n_frag_switch,
             combined_mask=combined_mask,
             edge_attr=None,  # TODO: no edge_attr is considered now
@@ -431,7 +530,7 @@ class EnSB(nn.Module):
             assert prev_t < t, f"{prev_t=}, {t=}"
 
             ode_out = odeint(f, xt, torch.tensor([t, prev_t]).to(xt),
-                method=self.opt.method, atol=self.opt.atol, rtol=self.opt.rtol
+                method=self.careful_opt().method, atol=self.careful_opt().atol, rtol=self.careful_opt().rtol
             )
             xt = ode_out[-1]
 
@@ -451,7 +550,8 @@ class EnSB(nn.Module):
 
     @torch.no_grad()
     def sample(self, x1, representations, conditions,
-               clip_denoise=True, nfe=None, log_count=10, verbose=False, ot_ode=True):
+               clip_denoise=True, nfe=None, log_count=10, verbose=False, ot_ode=True,
+               prior_override=None):
 
         # create discrete time steps that split [0, INTERVAL] into NFE sub-intervals.
         # e.g., if NFE=2 & INTERVAL=1000, then STEPS=[0, 500, 999] and 2 network
@@ -465,15 +565,35 @@ class EnSB(nn.Module):
         log_steps = [steps[i] for i in utils.space_indices(len(steps)-1, log_count)]
         assert log_steps[0] == 0
 
-        # Prepare data for inference
+        # Build the graph ONCE from the known midpoint prior (never the target
+        # ts_pos), then reuse it for sample_batch and every net_out_fn call.
         masks = [repre["mask"] for repre in representations]
         combined_mask = torch.cat(masks)
-        edge_index = get_edges_index(combined_mask, remove_self_edge=True)
         fragments_nodes = [repr["size"] for repr in representations]
         n_frag_switch = get_n_frag_switch(fragments_nodes)
+        if self.graph_config is None:
+            edge_index = get_edges_index(combined_mask, remove_self_edge=True)
+            subgraph_mask = get_subgraph_mask(edge_index, n_frag_switch)
+        else:
+            raw_r = representations[0]["pos"] * float(self.norm_values[0]) + float(self.norm_biases[0])
+            raw_p = representations[2]["pos"] * float(self.norm_values[0]) + float(self.norm_biases[0])
+            graph_reprs = [
+                {"size": representations[0]["size"], "pos": raw_r},
+                {"size": representations[1]["size"], "pos": 0.5 * (raw_r + raw_p)},
+                {"size": representations[2]["size"], "pos": raw_p},
+            ]
+            graph_masks = [get_mask_for_frag(natm_nodes) for natm_nodes in fragments_nodes]
+            edge_index, subgraph_mask = self._build_graph(graph_reprs, graph_masks, combined_mask, n_frag_switch)
 
         x0, x1, cond, x0_size, x0_other = self.sample_batch(
-            representations, conditions, return_timesteps=False, training=True)
+            representations, conditions, return_timesteps=False, training=True,
+            prebuilt_graph=(edge_index, subgraph_mask))
+
+        if prior_override is not None:
+            # The caller supplies the sampling prior (e.g. midpoint + noise for a
+            # seed sweep); it must not mutate the caller's tensor or the
+            # representations used for the graph/features.
+            x1 = prior_override.to(x1.device)
 
         xh_t = [
             torch.cat(
@@ -498,7 +618,7 @@ class EnSB(nn.Module):
             # xh_t[0][:, : self.pos_dim] = xt_r.to(xt.device)
             # xh_t[2][:, : self.pos_dim] = xt_p.to(xt.device)
 
-            _cond = conditions["condition"] if self.ts_guess else conditions
+            _cond = conditions["condition"] if isinstance(conditions, dict) else conditions
             net_eps_xh, _ = self.dynamics(
                 xh=xh_t,
                 edge_index=edge_index,
@@ -527,19 +647,19 @@ class EnSB(nn.Module):
             out = net_out_fn(xt, t)
             return self.compute_pred_x0(timestep.squeeze(), xt, out, clip_denoise=clip_denoise)
 
-        if self.opt.solver == "ddpm":
+        if self.careful_opt().solver == "ddpm":
             xs, pred_x0 = self.ddpm_sampling(
                 steps, pred_x0_fn, x1, ot_ode=ot_ode,
                 log_steps=log_steps, verbose=verbose, cog_mask=representations[self.idx]["mask"],
             )
-        elif self.opt.solver == "ode":
+        elif self.careful_opt().solver == "ode":
             xs, pred_x0 = self.ode_sampling(
                 steps, net_out_fn, pred_x0_fn, x1, t_size=representations[self.idx]["size"].size(0),
                 log_steps=log_steps, verbose=verbose, cog_mask=representations[self.idx]["mask"],
             )
-        elif self.opt.solver == "ei":
+        elif self.careful_opt().solver == "ei":
             xs, pred_x0 = self.EI_sampling(
-                steps, pred_x0_fn, x1, r=self.opt.order, ot_ode=ot_ode,
+                steps, pred_x0_fn, x1, r=self.careful_opt().order, ot_ode=ot_ode,
                 log_steps=log_steps, verbose=verbose, cog_mask=representations[self.idx]["mask"],
             )
 
