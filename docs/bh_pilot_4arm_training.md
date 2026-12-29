@@ -78,9 +78,24 @@ and periodic `VAL_RMSD_READOUT` lines. The training/validation/test edge
 sampler uses `drop_last=False` (every clean reaction is visited exactly once
 per epoch); validation/test loaders are sequential and unshuffled.
 
+Edge-mode `DynamicBatchSampler.__len__` equals the exact packed batch count
+(len(sampler) == len(list(sampler)) == the greedy packing the iterator yields),
+so PyTorch Lightning's default `limit_*_batches=1.0` epoch truncation at
+len(dataloader) visits every reaction exactly once: Arm 0 kNN-32 gives
+738 micro-batches/epoch for train (2,878 reactions = 1,439 × R↔P swap),
+70 for val (259), 53 for test (213). Gradient accumulation is set from the
+same sampler: Arm 0 mean 3.89 reactions/micro-batch → `accumulate=4`,
+effective batch 15.56 (~184.5 optimizer steps/epoch); Arm 1 radius-6Å mean
+2.59 → `accumulate=6`, effective batch 15.51 (1,113 micro-batches/epoch).
+
 EMA is enabled in all arm configs (`ema: true`, `ema_decay: 0.999`): the
 upstream `EMACallback` is attached by `build_trainer`, swaps the EMA weights in
 for validation, and writes EMA weights into the module at the end of training.
+A Lightning checkpoint stores the live weights in `state_dict` and the EMA
+weights in `callbacks.EMACallback.state_dict_ema`. The evaluator selects the
+weights explicitly with `--ema-weights ema` (default: loads the EMA state into
+the module; falls back to live only if the checkpoint has no EMA state, and
+records `weights_used` in the JSON) or `--ema-weights live`.
 
 ## Evaluation
 
@@ -89,6 +104,7 @@ python -m reactot.evaluate.evaluate_bh_pilot \
   --checkpoint "$RUN_DIR/checkpoints/<best>.ckpt" \
   --data-directory "$BH_RTP_DIR" --split test \
   --sampling-mode deterministic-1shot \
+  --ema-weights ema \
   --determinism-check \
   --output-json "$RUN_DIR/eval/test_1shot.json" \
   --output-markdown "$RUN_DIR/eval/test_1shot.md"

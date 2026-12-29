@@ -91,6 +91,43 @@ def _require_graph_config(module: SBModule) -> Dict[str, Any]:
     return dict(graph_config)
 
 
+def load_checkpoint_weights(module: SBModule, checkpoint_path: str, ema_weights: str = "ema") -> Dict[str, Any]:
+    """Load the evaluation weights explicitly: EMA (default) or live.
+
+    Lightning saves the live (last-step) weights in ``checkpoint["state_dict"]``
+    and the EMA weights in ``checkpoint["callbacks"]["EMACallback"]["state_dict_ema"]``
+    when the EMACallback was attached. ``ema_weights`` selects which is used:
+      * ``"ema"``: load ``state_dict_ema`` into the module; fall back to live
+        only if the checkpoint has no EMA state (recorded in the returned info);
+      * ``"live"``: keep the ``state_dict`` weights loaded by
+        ``load_from_checkpoint``.
+    Returns ``{"ema_weights": ..., "used": ..., "ema_available": bool}``.
+    """
+    if ema_weights not in ("ema", "live"):
+        raise ValueError(f"ema_weights must be 'ema' or 'live', got {ema_weights!r}")
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    callbacks = ckpt.get("callbacks", {}) or {}
+    ema_state = None
+    for name, state in callbacks.items():
+        if isinstance(state, dict) and "state_dict_ema" in state:
+            ema_state = state["state_dict_ema"]
+            break
+    if ema_weights == "ema" and ema_state is not None:
+        missing, unexpected = module.load_state_dict(ema_state, strict=False)
+        if missing or unexpected:
+            raise RuntimeError(
+                f"EMA state_dict does not match the module: missing={list(missing)[:5]} "
+                f"unexpected={list(unexpected)[:5]}"
+            )
+        return {"ema_weights": ema_weights, "used": "ema", "ema_available": True, "n_ema_tensors": len(ema_state)}
+    return {
+        "ema_weights": ema_weights,
+        "used": "live",
+        "ema_available": ema_state is not None,
+        "fallback_reason": None if ema_weights == "live" else "no state_dict_ema in checkpoint callbacks",
+    }
+
+
 class _EvalOpt:
     """Sampling options object consumed by EnSB.sample (solver defaults)."""
 
@@ -200,17 +237,30 @@ def make_eval_batches(dataset: ProcessedBHRTPTS1x, graph_config: Dict[str, Any],
 # ---------------------------------------------------------------------------
 # Full split evaluation
 # ---------------------------------------------------------------------------
+def load_eval_module(checkpoint_path: str, ema_weights: str = "ema") -> tuple:
+    """Load ``SBModule`` from a checkpoint and select the evaluation weights.
+
+    Returns ``(module, weight_info)`` where ``weight_info`` records whether the
+    EMA state or the live weights were used (see :func:`load_checkpoint_weights`).
+    """
+    module = SBModule.load_from_checkpoint(checkpoint_path, map_location="cpu")
+    weight_info = load_checkpoint_weights(module, checkpoint_path, ema_weights=ema_weights)
+    return module, weight_info
+
+
 def evaluate_split(
     checkpoint_path: str,
     data_directory: str,
     split: str = "test",
     overrides: Optional[Dict[str, Any]] = None,
     device: str = "cuda",
+    ema_weights: str = "ema",
 ) -> Dict[str, Any]:
     """Evaluate one checkpoint on one clean split; returns a metrics dict."""
-    module = SBModule.load_from_checkpoint(checkpoint_path, map_location="cpu")
+    module, weight_info = load_eval_module(checkpoint_path, ema_weights=ema_weights)
     graph_config = _require_graph_config(module)
     eval_cfg = resolve_evaluation_config(module, overrides)
+    eval_cfg["ema_weights"] = weight_info["used"]
     if not getattr(module, "process_type", "") == "BHRTP":
         raise ValueError(f"checkpoint process_type={module.process_type!r} is not BHRTP")
     module = module.to(device).eval()
@@ -264,6 +314,7 @@ def evaluate_split(
         "checkpoint": checkpoint_path,
         "graph_config": graph_config,
         "evaluation_config": eval_cfg,
+        "weights_used": weight_info,
         "timesteps": int(getattr(module.ddpm.schedule, "timesteps", 0)),
         "n_batches": n_batches,
         "wall_seconds": elapsed,
@@ -368,9 +419,9 @@ def make_eval_dataset(module: SBModule, data_directory: str, split: str) -> Proc
 
 def determinism_check(checkpoint_path: str, data_directory: str, split: str = "test",
                       overrides: Optional[Dict[str, Any]] = None, max_reactions: int = 4,
-                      device: str = "cuda") -> Dict[str, Any]:
+                      device: str = "cuda", ema_weights: str = "ema") -> Dict[str, Any]:
     """Two identical deterministic 1-shot solves must be identical (one reaction per batch)."""
-    module = SBModule.load_from_checkpoint(checkpoint_path, map_location="cpu")
+    module, _weight_info = load_eval_module(checkpoint_path, ema_weights=ema_weights)
     _require_graph_config(module)
     eval_cfg = resolve_evaluation_config(module, overrides)
     module = module.to(device).eval()
@@ -392,7 +443,7 @@ def determinism_check(checkpoint_path: str, data_directory: str, split: str = "t
 
 def repaint_resamplings_eval(checkpoint_path: str, data_directory: str, split: str = "test",
                              overrides: Optional[Dict[str, Any]] = None, device: str = "cuda",
-                             max_reactions: Optional[int] = None) -> Dict[str, Any]:
+                             max_reactions: Optional[int] = None, ema_weights: str = "ema") -> Dict[str, Any]:
     """Secondary: N-resampling Repaint loop over the same deterministic solve.
 
     Upstream ``resamplings``/``jump_length`` is the Repaint back-jump schedule.
@@ -402,7 +453,7 @@ def repaint_resamplings_eval(checkpoint_path: str, data_directory: str, split: s
     loop over the clean split (all reactions unless ``max_reactions`` is given)
     and reports the max absolute difference vs the single 1-shot solve.
     """
-    module = SBModule.load_from_checkpoint(checkpoint_path, map_location="cpu")
+    module, _weight_info = load_eval_module(checkpoint_path, ema_weights=ema_weights)
     _require_graph_config(module)
     eval_cfg = resolve_evaluation_config(module, overrides)
     module = module.to(device).eval()
@@ -427,9 +478,9 @@ def repaint_resamplings_eval(checkpoint_path: str, data_directory: str, split: s
 
 def seed_sweep_eval(checkpoint_path: str, data_directory: str, split: str = "test",
                     overrides: Optional[Dict[str, Any]] = None, draws: int = 5,
-                    noise_sigma: float = 0.1, device: str = "cuda") -> Dict[str, Any]:
+                    noise_sigma: float = 0.1, device: str = "cuda", ema_weights: str = "ema") -> Dict[str, Any]:
     """Diagnostic only: best-of-k min RMSD across different midpoint-prior noise seeds."""
-    module = SBModule.load_from_checkpoint(checkpoint_path, map_location="cpu")
+    module, _weight_info = load_eval_module(checkpoint_path, ema_weights=ema_weights)
     _require_graph_config(module)
     eval_cfg = resolve_evaluation_config(module, overrides)
     module = module.to(device).eval()
@@ -504,6 +555,9 @@ def main() -> None:
     parser.add_argument("--seed-sweep-sigma", type=float, default=0.1)
     parser.add_argument("--arm-name", default="")
     parser.add_argument("--max-reactions", type=int, default=None)
+    parser.add_argument("--ema-weights", default="ema", choices=["ema", "live"],
+                        help="Evaluate the EMA weights saved in callbacks/EMACallback "
+                             "(default; falls back to live if absent) or the live state_dict weights.")
     args = parser.parse_args()
 
     overrides: Dict[str, Any] = {
@@ -511,21 +565,22 @@ def main() -> None:
         "resamplings": args.resamplings, "jump_length": args.jump_length,
     }
     overrides = {k: v for k, v in overrides.items() if v is not None}
-    result = evaluate_split(args.checkpoint, args.data_directory, split=args.split, overrides=overrides)
+    result = evaluate_split(args.checkpoint, args.data_directory, split=args.split, overrides=overrides,
+                            ema_weights=args.ema_weights)
     if args.max_reactions is not None:
         result["per_reaction"] = result["per_reaction"][: args.max_reactions]
         result["metrics"] = aggregate_metrics(result["per_reaction"])
         result["n_reactions"] = len(result["per_reaction"])
     if args.determinism_check:
-        result["determinism_check"] = determinism_check(args.checkpoint, args.data_directory, split=args.split, overrides=overrides)
+        result["determinism_check"] = determinism_check(args.checkpoint, args.data_directory, split=args.split, overrides=overrides, ema_weights=args.ema_weights)
     if args.sampling_mode == "repaint-resamplings-5":
         result["repaint_resamplings_secondary"] = repaint_resamplings_eval(
-            args.checkpoint, args.data_directory, split=args.split, overrides=overrides
+            args.checkpoint, args.data_directory, split=args.split, overrides=overrides, ema_weights=args.ema_weights
         )
     if args.seed_sweep_draws:
         result["seed_sweep_diagnostic"] = seed_sweep_eval(
             args.checkpoint, args.data_directory, split=args.split, overrides=overrides,
-            draws=args.seed_sweep_draws, noise_sigma=args.seed_sweep_sigma,
+            draws=args.seed_sweep_draws, noise_sigma=args.seed_sweep_sigma, ema_weights=args.ema_weights,
         )
     if args.output_json:
         out = Path(args.output_json)

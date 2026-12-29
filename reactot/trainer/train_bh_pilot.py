@@ -272,26 +272,20 @@ def compute_accumulate_grad_batches(cfg: Dict[str, Any], module: SBModule, outpu
         return {"mean_micro_batch": mean_count, "accumulate_grad_batches": accum,
                 "effective_batch_size": effective_batch}
     from reactot.utils.sparse_graph import edge_counts_for_dataset
+    from reactot.dataset.sampler import DynamicBatchSampler
     dataset = module._make_bh_dataset("train", swapping_react_prod=bool(training_cfg.get("swapping_react_prod", True)))
     counts = edge_counts_for_dataset(dataset, cfg["graph_config"])
     dataset.edge_counts = counts
-    # simulate the sampler's sequential packing over one shuffled pass
-    rng = np.random.default_rng(42)
-    perm = rng.permutation(len(dataset))
-    emax = int(sampler_cfg["max_num"])
-    batch_sizes = []
-    cur = 0
-    cur_n = 0
-    for idx in perm:
-        e = int(counts[idx])
-        if cur_n > 0 and cur + e > emax:
-            batch_sizes.append(cur_n)
-            cur = 0
-            cur_n = 0
-        cur += e
-        cur_n += 1
-    if cur_n:
-        batch_sizes.append(cur_n)
+    # Use the real edge sampler (same order/seed/packing as training) as the
+    # single source of truth: len(sampler) == number of packed micro batches.
+    sampler = DynamicBatchSampler(
+        dataset=dataset,
+        max_num=int(sampler_cfg["max_num"]),
+        mode="edge",
+        shuffle=bool(sampler_cfg.get("shuffle", True)),
+        drop_last=bool(sampler_cfg.get("drop_last", False)),
+    )
+    batch_sizes = [len(b) for b in sampler]
     mean_micro = float(np.mean(batch_sizes)) if batch_sizes else 1.0
     max_micro = int(np.max(batch_sizes)) if batch_sizes else 1
     accum = max(1, int(round(effective_batch / mean_micro)))
@@ -299,7 +293,10 @@ def compute_accumulate_grad_batches(cfg: Dict[str, Any], module: SBModule, outpu
         "mean_micro_batch": mean_micro,
         "max_micro_batch": max_micro,
         "n_micro_batches_per_epoch": len(batch_sizes),
+        "micro_batches_per_epoch_from_sampler_len": len(sampler),
+        "reactions_per_epoch": int(sum(batch_sizes)),
         "accumulate_grad_batches": accum,
+        "optimizer_steps_per_epoch": float(len(batch_sizes)) / float(accum),
         "effective_batch_size": effective_batch,
         "effective_batch_realized": accum * mean_micro,
     }

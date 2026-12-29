@@ -833,3 +833,130 @@ def test_bh_epoch_10_and_19_hooks_do_not_crash():
             module.on_train_epoch_end()
     finally:
         SBModule.current_epoch = original_current_epoch  # type: ignore[assignment]
+
+
+@requires_real_data
+def test_lightning_trainer_epoch_visits_every_reaction_exactly_once():
+    """Regression (Blocker 3): PyTorch Lightning truncates an epoch at
+    len(dataloader) == len(batch_sampler). The edge-mode __len__ must equal the
+    exact packed batch count so a Trainer-driven epoch (limit_*_batches=1.0)
+    visits every clean reaction exactly once."""
+    import pytorch_lightning as pl
+    from torch import nn
+    from reactot.trainer.bh_config_defaults import default_arm_config
+    from reactot.dataset.bh_rtp_ts1x import ProcessedBHRTPTS1x
+
+    class _CountingModule(pl.LightningModule):
+        def __init__(self):
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+            self.visited_train, self.visited_val, self.visited_test = [], [], []
+
+        def training_step(self, batch, batch_idx):
+            self.visited_train.extend(batch[1]["reaction_id"])
+            return self.p.sum() * 0.0
+
+        def validation_step(self, batch, batch_idx):
+            self.visited_val.extend(batch[1]["reaction_id"])
+
+        def test_step(self, batch, batch_idx):
+            self.visited_test.extend(batch[1]["reaction_id"])
+
+        def configure_optimizers(self):
+            return torch.optim.SGD([self.p], lr=0.0)
+
+    from reactot.dataset.sampler import DynamicBatchSampler
+    from reactot.utils.sparse_graph import edge_counts_for_dataset
+    cfg = default_arm_config("arm0_knn32_transfer")
+    sc = dict(cfg["training_config"]["sampler_config"])
+    make_kwargs = dict(max_num=sc["max_num"], mode="edge", drop_last=False)
+
+    def make_loader(split, shuffle):
+        ds = ProcessedBHRTPTS1x(data_dir=BH_RTP_DIR, split=split,
+                                swapping_react_prod=(split == "train"))
+        ds.edge_counts = edge_counts_for_dataset(ds, cfg["graph_config"])
+        sampler = DynamicBatchSampler(dataset=ds, shuffle=shuffle, **make_kwargs)
+        assert len(sampler) == len(list(sampler)), (split, len(sampler), len(list(sampler)))
+        from torch.utils.data import DataLoader
+        return DataLoader(ds, batch_sampler=sampler, num_workers=0, collate_fn=ds.collate_fn), ds
+
+    train_loader, train_ds = make_loader("train", True)
+    val_loader, val_ds = make_loader("val", False)
+    test_loader, test_ds = make_loader("test", False)
+    assert len(train_loader) == 738 and len(val_loader) == 70 and len(test_loader) == 53
+
+    probe = _CountingModule()
+    trainer = pl.Trainer(
+        max_epochs=1, accelerator="cpu", logger=False, enable_checkpointing=False,
+        enable_progress_bar=False, enable_model_summary=False, num_sanity_val_steps=0,
+        limit_train_batches=1.0, limit_val_batches=1.0, use_distributed_sampler=False,
+        callbacks=[],
+    )
+    trainer.fit(probe, train_dataloaders=train_loader, val_dataloaders=val_loader)
+    trainer.test(probe, dataloaders=test_loader, verbose=False)
+
+    assert len(probe.visited_train) == len(train_ds) == 2878
+    assert sorted(probe.visited_train) == sorted(train_ds.reaction_ids() * 2)  # R<->P duplicates
+    assert len(probe.visited_val) == len(val_ds) == 259
+    assert set(probe.visited_val) == set(val_ds.reaction_ids())
+    assert len(probe.visited_test) == len(test_ds) == 213
+    assert set(probe.visited_test) == set(test_ds.reaction_ids())
+    # sequential val/test order
+    assert probe.visited_val == val_ds.reaction_ids()
+    assert probe.visited_test == test_ds.reaction_ids()
+
+
+@requires_pretrained
+def test_eval_ema_weights_loading(tmp_path):
+    """Checkpoint carries live weights in state_dict and EMA in
+    callbacks/EMACallback/state_dict_ema; the evaluator selects explicitly."""
+    from reactot.trainer.train_bh_pilot import build_sb_module
+    from reactot.trainer.bh_config_defaults import default_arm_config
+    from reactot.trainer.ema import EMACallback
+    from reactot.evaluate.evaluate_bh_pilot import load_checkpoint_weights, load_eval_module
+
+    cfg = default_arm_config("arm0_knn32_transfer")
+    cfg["training_config"]["datadir"] = str(BH_RTP_DIR)
+    module, _ = build_sb_module(cfg, str(PRETRAINED_CKPT))
+    ema_cb = EMACallback(pl_module=module, decay=0.999)
+    # make the EMA state clearly different from the live weights
+    for p in ema_cb.ema.module.parameters():
+        p.data.add_(0.5)
+    ema_state = ema_cb.state_dict()["state_dict_ema"]
+    ckpt = tmp_path / "with_ema.ckpt"
+    torch.save({
+        "state_dict": module.state_dict(),
+        "pytorch-lightning_version": __import__("pytorch_lightning").__version__,
+        "epoch": 0, "global_step": 0,
+        "callbacks": {"EMACallback": {"state_dict_ema": ema_state}},
+        "hyper_parameters": {
+            "model_config": cfg["model_config"], "optimizer_config": cfg["optimizer_config"],
+            "training_config": cfg["training_config"], "node_nfs": [16, 16, 16], "edge_nf": 0,
+            "condition_nf": 6, "fragment_names": ["R", "TS", "P"], "pos_dim": 3,
+            "update_pocket_coords": True, "condition_time": True, "edge_cutoff": None,
+            "norm_values": (1.0, 1.0, 1.0), "norm_biases": (0.0, 0.0, 0.0), "noise_schedule": "cosine",
+            "timesteps": 3000, "precision": 1e-5, "loss_type": "l2", "pos_only": True,
+            "process_type": "BHRTP", "model": __import__("reactot.model", fromlist=["LEFTNet"]).LEFTNet,
+            "enforce_same_encoding": None, "scales": [1.0, 2.0, 1.0], "eval_epochs": 1, "source": None,
+            "fixed_idx": [0, 2], "mapping": "R+P->TS", "mapping_initial": "RP", "beta_max": 0.3,
+            "nfe": 25, "ot_ode": True, "power": 0.5, "inv_power": 1.0, "sigma": 0.0, "ts_guess": False,
+            "idx": 1, "pbc": False, "graph_config": cfg["graph_config"],
+        },
+    }, ckpt)
+    m_ema, info_ema = load_eval_module(str(ckpt), ema_weights="ema")
+    assert info_ema["used"] == "ema" and info_ema["ema_available"] is True
+    live_param = module.state_dict()["ddpm.dynamics.encoders.0.mlp.0.linear.weight"]
+    ema_param = m_ema.state_dict()["ddpm.dynamics.encoders.0.mlp.0.linear.weight"]
+    assert torch.allclose(ema_param, live_param + 0.5), (ema_param - live_param).abs().max()
+    m_live, info_live = load_eval_module(str(ckpt), ema_weights="live")
+    assert info_live["used"] == "live"
+    assert torch.allclose(m_live.state_dict()["ddpm.dynamics.encoders.0.mlp.0.linear.weight"], live_param)
+    # a checkpoint without EMA callbacks falls back to live and says so
+    ckpt2 = tmp_path / "no_ema.ckpt"
+    import shutil
+    d = torch.load(ckpt, map_location="cpu", weights_only=False)
+    d.pop("callbacks")
+    torch.save(d, ckpt2)
+    m_fb, info_fb = load_eval_module(str(ckpt2), ema_weights="ema")
+    assert info_fb["used"] == "live" and info_fb["ema_available"] is False
+    assert "no state_dict_ema" in info_fb["fallback_reason"]

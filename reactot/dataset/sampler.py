@@ -113,12 +113,56 @@ class DynamicBatchSampler(Sampler):
             # max_batch as None (iterate the whole dataset once per epoch).
             self.max_batch = len(dataset) // self.batch_size
 
+    def _edge_packed_batches(self) -> List[List[int]]:
+        """Materialize the exact packed batches the iterator yields (edge mode).
+
+        Uses the same order (``self.sampler``) and the same greedy packing as
+        :meth:`__iter__`, so ``len(list(sampler)) == len(sampler)``. Cached per
+        sampler instance (the order is deterministic: seed 42 for shuffle, or
+        sequential for val/test).
+        """
+        if getattr(self, "_packed_cache", None) is None:
+            self._packed_cache = list(self._iter_edge_batches())
+        return self._packed_cache
+
+    def _iter_edge_batches(self) -> Iterator[List[int]]:
+        """Edge-mode greedy packing shared by ``__iter__`` and ``__len__``."""
+        batch: List[int] = []
+        batch_n = 0
+        num_batch = 0
+        for idx in self.sampler:
+            if self.edge_counts is None:
+                raise ValueError("edge mode requires per-sample edge counts (dataset.edge_counts)")
+            n = int(self.edge_counts[idx])
+            if len(batch) and batch_n + n > self.max_num:
+                yield batch
+                batch = []
+                batch_n = 0
+                num_batch += 1
+                if (self.max_batch is not None) and (num_batch > self.max_batch):
+                    return
+            if n > self.max_num:
+                if self.skip_too_big:
+                    continue
+                warnings.warn(
+                    f"Size of data sample at index {idx} is larger than"
+                    f"{self.max_num} at {self.mode}s (got {n})."
+                    "This warning suugests that some systems you have does"
+                    "not fit in one GPU."
+                )
+            batch.append(idx)
+            batch_n += n
+        if not self.drop_last and len(batch):
+            yield batch
+
     def __len__(self):
+        if self.mode == "edge" and self.max_batch is None:
+            # Exact packed batch count (NOT an estimate): PyTorch Lightning
+            # truncates an epoch at ``len(dataloader) == len(batch_sampler)``,
+            # so an underestimate would silently skip reactions every epoch.
+            return len(self._edge_packed_batches())
         if self.max_batch is not None:
             return self.max_batch
-        if self.mode == "edge" and self.edge_counts is not None:
-            total_edges = int(np.sum(self.edge_counts))
-            return max(1, int(np.ceil(total_edges / float(self.max_num))))
         return max(1, len(self.sampler) // max(1, int(self.batch_size)))
 
     @staticmethod
@@ -142,17 +186,18 @@ class DynamicBatchSampler(Sampler):
         return x ** 2
 
     def __iter__(self) -> Iterator[List[int]]:
+        if self.mode == "edge":
+            # Yield exactly the packed batches counted by __len__ (cached; the
+            # order is deterministic per sampler instance).
+            for batch in self._edge_packed_batches():
+                yield list(batch)
+            return
         batch: List[int] = []
         batch_n = 0
         num_batch = 0
         for idx in self.sampler:
-            if self.mode == "edge":
-                if self.edge_counts is None:
-                    raise ValueError("edge mode requires per-sample edge counts (dataset.edge_counts)")
-                n = int(self.edge_counts[idx])
-            else:
-                data = self.dataset[idx]
-                n = self.mode_calc(data["size_0"].item())
+            data = self.dataset[idx]
+            n = self.mode_calc(data["size_0"].item())
 
             if len(batch) and batch_n + n > self.max_num:
                 # Mini-batch filled
@@ -161,11 +206,11 @@ class DynamicBatchSampler(Sampler):
                 batch = []
                 batch_n = 0
                 num_batch += 1
-            
+
                 if (self.max_batch is not None) \
                     and (num_batch > self.max_batch):
-                    break 
-                
+                    break
+
             if n > self.max_num:
                 if self.skip_too_big:
                     continue
@@ -178,6 +223,6 @@ class DynamicBatchSampler(Sampler):
                     )
             batch.append(idx)
             batch_n += n
-        
+
         if not self.drop_last and len(batch):
             yield batch
