@@ -180,17 +180,27 @@ class EGNNDynamics(BaseDynamics):
             pos = self.pbc_pos(pos, [length_of_cell] * 3)
             
 
+        model_kwargs = dict(
+            edge_mask=None,
+            update_coords_mask=update_coords_mask,
+            subgraph_mask=subgraph_mask[:, None],
+            pbc=pbc,
+            distance_vectors=distance_vectors,
+        )
+        # Only LEFTNet-style models accept the per-node fragment / reaction
+        # labels. The vanilla dense Transition1x path leaves ``frame_assembly``
+        # at its default ("assembled") and does not use these labels, so it is
+        # unaffected by passing them.
+        if getattr(self.model, "frame_assembly", None) is not None:
+            model_kwargs["n_frag_switch"] = n_frag_switch
+            model_kwargs["combined_mask"] = combined_mask
         h_final, pos_final, edge_attr_final = self.model(
             h,
             pos,
             edge_index,
             edge_attr,
             node_mask=None,
-            edge_mask=None,
-            update_coords_mask=update_coords_mask,
-            subgraph_mask=subgraph_mask[:, None],
-            pbc=pbc,
-            distance_vectors=distance_vectors,
+            **model_kwargs
         )
         vel = pos_final - pos
         if torch.any(torch.isnan(vel)):

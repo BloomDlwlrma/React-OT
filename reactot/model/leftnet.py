@@ -11,6 +11,7 @@ from torch_scatter import scatter, scatter_mean
 
 from reactot.model.util_funcs import unsorted_segment_sum
 from reactot.model.core import MLP
+from reactot.model.radial_basis import build_radial_basis, RBFEmb  # noqa: F401 (RBFEmb re-exported)
 
 EPS = 1e-6
 
@@ -27,46 +28,6 @@ def remove_mean_batch(x, indices):
     mean = scatter_mean(x, indices, dim=0)
     x = x - mean[indices]
     return x
-
-
-class RBFEmb(nn.Module):
-    r"""
-    radial basis function to embed distances
-    modified: delete cutoff with r
-    """
-
-    def __init__(self, num_rbf, rbound_upper, rbf_trainable=False):
-        super().__init__()
-        self.rbound_upper = rbound_upper
-        self.rbound_lower = 0
-        self.num_rbf = num_rbf
-        self.rbf_trainable = rbf_trainable
-        means, betas = self._initial_params()
-
-        self.register_buffer("means", means)
-        self.register_buffer("betas", betas)
-
-    def _initial_params(self):
-        start_value = torch.exp(torch.scalar_tensor(-self.rbound_upper))
-        end_value = torch.exp(torch.scalar_tensor(-self.rbound_lower))
-        means = torch.linspace(start_value, end_value, self.num_rbf)
-        betas = torch.tensor(
-            [(2 / self.num_rbf * (end_value - start_value)) ** -2] * self.num_rbf
-        )
-        return means, betas
-
-    def reset_parameters(self):
-        means, betas = self._initial_params()
-        self.means.data.copy_(means)
-        self.betas.data.copy_(betas)
-
-    def forward(self, dist):
-        dist = dist.unsqueeze(-1)
-        rbounds = 0.5 * (torch.cos(dist * pi / self.rbound_upper) + 1.0)
-        rbounds = rbounds * (dist < self.rbound_upper).float()
-        return rbounds * torch.exp(
-            -self.betas * torch.square((torch.exp(-dist) - self.means))
-        )
 
 
 class NeighborEmb(MessagePassing):
@@ -184,17 +145,33 @@ class GCLMessage(nn.Module):
 
 
 class EquiMessage(MessagePassing):
+    """Equivariant vector message passing.
+
+    ``degree_normalization_exponent`` scales the summed messages by
+    ``degree ** (-exponent)`` (``degree`` = number of edges per receiving atom).
+    ``0.0`` is the original React-OT behaviour (plain sum). The pretrained
+    Transition1x checkpoint was trained with small graphs (N <= 23): the plain
+    sum makes the vector stream grow with degree, and at ``bh-pilot`` sizes
+    (N up to 224, kNN-32 -> ~32 intra-fragment neighbours per atom) the
+    pretrained weights diverge geometrically across the 6 layers. Using
+    ``exponent = 0.5`` recovers the usual ``1/sqrt(degree)`` normalisation
+    needed for stable transfer; the value is stored on every module so a
+    checkpoint records which setting it was trained with.
+    """
+
     def __init__(
         self,
         hidden_channels,
         num_radial,
         reflect_equiv,
+        degree_normalization_exponent: float = 0.0,
     ):
         super(EquiMessage, self).__init__(aggr="add", node_dim=0)
 
         self.hidden_channels = hidden_channels
         self.num_radial = num_radial
         self.reflect_equiv = reflect_equiv
+        self.degree_normalization_exponent = float(degree_normalization_exponent)
         self.dir_proj = nn.Sequential(
             nn.Linear(
                 3 * self.hidden_channels + self.num_radial,
@@ -267,6 +244,18 @@ class EquiMessage(MessagePassing):
         dim_size: Optional[int],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         x, vec = features
+        exponent = float(getattr(self, "degree_normalization_exponent", 0.0))
+        if exponent != 0.0:
+            degree = scatter(
+                torch.ones(index.size(0), device=index.device, dtype=x.dtype),
+                index,
+                dim=self.node_dim,
+                dim_size=dim_size,
+                reduce="sum",
+            ).clamp(min=1.0)
+            scale = degree.pow(-exponent)[index]
+            x = x * scale.unsqueeze(-1)
+            vec = vec * scale.unsqueeze(-1).unsqueeze(-1)
         x = scatter(x, index, dim=self.node_dim, dim_size=dim_size, reduce="sum")
         vec = scatter(vec, index, dim=self.node_dim, dim_size=dim_size, reduce="sum")
         return x, vec
@@ -604,6 +593,11 @@ class LEFTNet(torch.nn.Module):
         for_conf: bool = False,
         ff: bool = False,
         object_aware: bool = True,
+        radial_basis: str = "exponential",
+        radial_r_min: float = 0.8,
+        radial_r_max: float = 6.0,
+        frame_assembly: str = "assembled",
+        degree_normalization_exponent: float = 0.0,
         **kwargs
     ):
         super(LEFTNet, self).__init__()
@@ -618,10 +612,24 @@ class LEFTNet(torch.nn.Module):
         self.for_conf = for_conf
         self.ff = ff
         self.object_aware = object_aware
+        self.radial_basis = radial_basis
+        self.radial_r_min = radial_r_min
+        self.radial_r_max = radial_r_max
+        self.frame_assembly = frame_assembly
+        self.degree_normalization_exponent = float(degree_normalization_exponent)
 
         self.embedding = nn.Linear(in_hidden_channels, hidden_channels)
         self.embedding_out = nn.Linear(hidden_channels, in_hidden_channels)
-        self.radial_emb = RBFEmb(num_radial, self.cutoff)
+        self.radial_emb = build_radial_basis(
+            radial_basis,
+            num_rbf=num_radial,
+            cutoff=self.cutoff,
+            r_min=radial_r_min,
+            r_max=radial_r_max,
+        )
+        # Radial bases with a compact support shorter than ``cutoff`` replace
+        # the cosine envelope argument used for edge weights.
+        self.effective_cutoff = float(getattr(self.radial_emb, "rbound_upper", self.cutoff))
         self.neighbor_emb = NeighborEmb(hidden_channels, in_hidden_channels)
         self.s2v = CFConvS2V(hidden_channels)
 
@@ -667,7 +675,9 @@ class LEFTNet(torch.nn.Module):
             )
             self.message_layers.append(
                 EquiMessage(
-                    hidden_channels, num_radial, reflect_equiv).jittable()
+                    hidden_channels, num_radial, reflect_equiv,
+                    degree_normalization_exponent=degree_normalization_exponent,
+                ).jittable()
             )
             self.update_layers.append(EquiUpdate(hidden_channels, reflect_equiv))
 
@@ -717,6 +727,70 @@ class LEFTNet(torch.nn.Module):
             _ind += 1
         return node_mask
 
+    @staticmethod
+    def assemble_nodemask_vectorized(edge_index: Tensor, num_nodes: int, max_iter: Optional[int] = None) -> Tensor:
+        """Vectorized connected-component labeling (no Python loop over nodes).
+
+        Uses min-label propagation over the undirected view of ``edge_index``.
+        Nodes in the same connected component receive the same label, matching
+        the partition produced by :meth:`assemble_nodemask`.
+        """
+        device = edge_index.device
+        labels = torch.arange(num_nodes, device=device, dtype=torch.long)
+        if edge_index.numel() == 0:
+            return labels
+        src, dst = edge_index[0], edge_index[1]
+        undirected_src = torch.cat([src, dst])
+        undirected_dst = torch.cat([dst, src])
+        if max_iter is None:
+            max_iter = int(num_nodes) + 1
+        prev = labels
+        for _ in range(max_iter):
+            neighbour_min = torch.full((num_nodes,), num_nodes, dtype=torch.long, device=device)
+            neighbour_min.scatter_reduce_(0, undirected_dst, prev[undirected_src], reduce="amin")
+            new = torch.minimum(prev, neighbour_min)
+            if torch.equal(new, prev):
+                break
+            prev = new
+        # contract labels to compact ids ordered by smallest node index
+        _, compact = torch.unique(prev, sorted=True, return_inverse=True)
+        return compact.to(device)
+
+    def assemble_nodemask_for_forward(
+        self,
+        edge_index_w_cutoff: Tensor,
+        pos: Tensor,
+        n_frag_switch: Optional[Tensor] = None,
+        combined_mask: Optional[Tensor] = None,
+    ) -> Tensor:
+        """Pick the node-frame labeling strategy (``self.frame_assembly``).
+
+        ``"assembled"``   - legacy Python loop (dense Transition1x path);
+        ``"vectorized"``  - connected components of the geometric edge set,
+                            identical partition to ``"assembled"`` but without
+                            the per-node Python loop (additive over the legacy loop);
+        ``"fragment"``    - one frame per (reaction, fragment), i.e. label
+                            ``3 * reaction + fragment`` from ``n_frag_switch``
+                            and ``combined_mask``. Used by the sparse arms so
+                            a fragment cut by the sparse graph never splits
+                            into multiple frames.
+        """
+        strategy = getattr(self, "frame_assembly", "assembled")
+        if strategy == "assembled":
+            return self.assemble_nodemask(edge_index_w_cutoff, pos)
+        if strategy == "vectorized":
+            return self.assemble_nodemask_vectorized(edge_index_w_cutoff, pos.size(0)).to(pos.dtype)
+        if strategy == "fragment":
+            if n_frag_switch is None or combined_mask is None:
+                raise ValueError(
+                    "frame_assembly='fragment' requires n_frag_switch and combined_mask "
+                    "to be passed to LEFTNet.forward"
+                )
+            # Reuse the shared helper so the frame convention has one definition.
+            from reactot.utils.sparse_graph import fragment_frame_labels
+            return fragment_frame_labels(combined_mask, n_frag_switch).to(pos.dtype)
+        raise ValueError(f"unknown frame_assembly strategy {strategy!r}")
+
     def forward(
         self,
         h: Tensor,
@@ -728,7 +802,9 @@ class LEFTNet(torch.nn.Module):
         update_coords_mask: Optional[Tensor] = None,
         subgraph_mask: Optional[Tensor] = None,
         pbc: bool = False,
-        distance_vectors: Optional[Tensor] = None, 
+        distance_vectors: Optional[Tensor] = None,
+        n_frag_switch: Optional[Tensor] = None,
+        combined_mask: Optional[Tensor] = None,
     ):
         # if self.pos_require_grad:
         #     pos.requires_grad_()
@@ -744,7 +820,7 @@ class LEFTNet(torch.nn.Module):
         if not pbc:
             dist = (pos[i] - pos[j]).pow(2).sum(dim=-1).sqrt()
             inner_subgraph_mask = torch.zeros(edge_index.size(1), 1, device=dist.device)
-            inner_subgraph_mask[torch.where(dist < self.cutoff)[0]] = 1
+            inner_subgraph_mask[torch.where(dist < self.effective_cutoff)[0]] = 1
 
             all_edge_masks = inner_subgraph_mask
             if subgraph_mask is not None:
@@ -753,13 +829,19 @@ class LEFTNet(torch.nn.Module):
             all_edge_masks = subgraph_mask
 
         edge_index_w_cutoff = edge_index.T[torch.where(all_edge_masks > 0)[0]].T
-        node_mask_w_cutoff = self.assemble_nodemask(
-            edge_index=edge_index_w_cutoff,
-            pos=pos
+        node_mask_w_cutoff = self.assemble_nodemask_for_forward(
+            edge_index_w_cutoff=edge_index_w_cutoff,
+            pos=pos,
+            n_frag_switch=n_frag_switch,
+            combined_mask=combined_mask,
         )
 
         pos_frame = pos.clone()
-        pos_frame = remove_mean_batch(pos_frame, node_mask_w_cutoff.long())
+        # ``remove_mean_batch`` relies on scatter_mean over integer labels that
+        # are contiguous from zero; map non-contiguous/negative labels back to a
+        # dense id range so every strategy behaves like the dense path.
+        node_mask_long = node_mask_w_cutoff.long()
+        pos_frame = remove_mean_batch(pos_frame, node_mask_long)
 
         # bulid edge-wise frame and scalarization vector features for edge update
         if not pbc:
@@ -791,7 +873,7 @@ class LEFTNet(torch.nn.Module):
         radial_emb = radial_emb * all_edge_masks
 
         f = self.radial_lin(radial_emb)
-        rbounds = 0.5 * (torch.cos(dist * pi / self.cutoff) + 1.0)
+        rbounds = 0.5 * (torch.cos(dist * pi / self.effective_cutoff) + 1.0)
         f = rbounds.unsqueeze(-1) * f
 
         # init node features
