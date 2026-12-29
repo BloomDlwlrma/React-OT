@@ -84,9 +84,28 @@ so PyTorch Lightning's default `limit_*_batches=1.0` epoch truncation at
 len(dataloader) visits every reaction exactly once: Arm 0 kNN-32 gives
 738 micro-batches/epoch for train (2,878 reactions = 1,439 × R↔P swap),
 70 for val (259), 53 for test (213). Gradient accumulation is set from the
-same sampler: Arm 0 mean 3.89 reactions/micro-batch → `accumulate=4`,
-effective batch 15.56 (~184.5 optimizer steps/epoch); Arm 1 radius-6Å mean
-2.59 → `accumulate=6`, effective batch 15.51 (1,113 micro-batches/epoch).
+same sampler: Arm 0 mean 3.90 reactions/micro-batch → `accumulate=4`,
+effective batch 15.60 (~184.5 optimizer steps/epoch); Arm 1 radius-6 Å gives
+1,118 micro-batches/epoch, mean 2.57 → `accumulate=6`, effective batch 15.45
+(~186.3 optimizer steps/epoch).
+
+**Sampler order is fixed across epochs (intended for this pilot):** the
+`DynamicBatchSampler` uses `RandomSampler(generator=manual_seed(42))`, so the
+shuffled order is identical every epoch; the packed-batch cache
+(`_edge_packed_batches`) freezes that packing for the lifetime of the sampler
+instance. Identity across epochs is deliberate: it makes the edge-budgeted
+batch composition, the `accumulate_grad_batches` factor and the
+micro-batches/epoch count reproducible chunk-to-chunk and across arms (and the
+train loop is deterministic given the same weights/seed). Per-epoch reshuffle
+is not enabled in this pilot; if wanted later it should be a separate, explicit
+`reshuffle_each_epoch` flag (e.g. seed + epoch in the `RandomSampler`
+generator, cache invalidated per epoch) and is intentionally not changed here.
+
+Note: `SBModule.val_loader_no_swap` (with `max_batch=8` from the legacy
+key `validation_sample_max_batches`) is an inert legacy path for `BHRTP` — the
+upstream TS1x `eval_rmsd` loop that consumed it is skipped for BH
+(`_legacy_eval_enabled()` is False); BH validation RMSD comes from
+`ValidationRmsdCallback` and the evaluator CLI.
 
 EMA is enabled in all arm configs (`ema: true`, `ema_decay: 0.999`): the
 upstream `EMACallback` is attached by `build_trainer`, swaps the EMA weights in
