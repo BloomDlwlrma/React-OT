@@ -35,12 +35,15 @@ PROCESS_FUNC = {
     "TS1x": ProcessedTS1x,
     "Zeolite": ProcessedZeolite,
 }
+from reactot.dataset.bh_rtp_ts1x import ProcessedBHRTPTS1x  # noqa: E402
+PROCESS_FUNC["BHRTP"] = ProcessedBHRTPTS1x
 FILE_TYPE = {
     "QM9": ".npz",
     "DoubleQM9": ".npz",
     "TripleQM9": ".npz",
     "TS1x": ".pkl",
     "Zeolite": ".pkl",
+    "BHRTP": ".parquet",
 }
 LR_SCHEDULER = {
     "cos": CosineAnnealingWarmRestarts,
@@ -813,6 +816,7 @@ class SBModule(LightningModule):
         ts_guess: bool = False,
         idx: int = 1,
         pbc: bool = False,
+        graph_config: Optional[Dict] = None,
     ) -> None:
         super().__init__()
         egnn_dynamics = EGNNDynamics(
@@ -856,10 +860,14 @@ class SBModule(LightningModule):
             sigma=sigma,
             ts_guess=ts_guess,
             idx=idx,
+            graph_config=graph_config,
         )
         self.model_config = model_config
         self.optimizer_config = optimizer_config
         self.training_config = training_config
+        self.graph_config = graph_config
+        # BH transfer schedule bookkeeping (used by the stage scheduler callback).
+        self.stage_boundary_epochs: List[int] = []
         self.loss_type = loss_type
         self.n_fragments = len(fragment_names)
         self.remove_h = training_config["remove_h"]
@@ -886,20 +894,18 @@ class SBModule(LightningModule):
         self._test_step_outputs = []
 
 
-    def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(
-            self.ddpm.parameters(),
-            **self.optimizer_config
+    def _make_bh_dataset(self, split: str, swapping_react_prod: bool, max_reactions: Optional[int] = None):
+        """Build a ``ProcessedBHRTPTS1x`` dataset for ``split`` from the training config."""
+        training_config = self.training_config
+        return ProcessedBHRTPTS1x(
+            data_dir=training_config.get("datadir") or None,
+            split=split,
+            include_non_clean=bool(training_config.get("include_non_clean", False)),
+            swapping_react_prod=swapping_react_prod,
+            z_feature_mode=str(training_config.get("z_feature_mode", "scaled")),
+            z_feature_scale=float(training_config.get("z_feature_scale", 53.0)),
+            max_reactions=max_reactions,
         )
-        if not self.training_config["lr_schedule_type"] is None:
-            scheduler_func = LR_SCHEDULER[self.training_config["lr_schedule_type"]]
-            scheduler = scheduler_func(
-                optimizer=optimizer,
-                **self.training_config["lr_schedule_config"]
-            )
-            return [optimizer], [scheduler]
-        else:
-            return optimizer
 
     def setup(
         self,
@@ -915,6 +921,9 @@ class SBModule(LightningModule):
                 {"swapping_react_prod": swapping_react_prod}
             )
         self.training_config.update({"ts_guess": self.ts_guess})
+        if self.process_type == "BHRTP":
+            self._setup_bh(stage, device)
+            return
         if stage == "fit":
             self.train_dataset = func(
                 Path(
@@ -977,7 +986,101 @@ class SBModule(LightningModule):
         else:
             raise NotImplementedError
 
+    def configure_optimizers(self):
+        # BH arms: separate learning-rate groups for the vocabulary encoders
+        # (+ widened LEFTNet input/output projections) and the pretrained
+        # geometric backbone. Vanilla TS1x configs do not define these keys and
+        # keep the original single-group AdamW path.
+        if "encoder_learning_rate" in self.training_config or "backbone_learning_rate" in self.training_config:
+            encoder_lr = float(self.training_config.get("encoder_learning_rate", self.optimizer_config.get("lr", 1e-4)))
+            backbone_lr = float(self.training_config.get("backbone_learning_rate", self.optimizer_config.get("lr", 1e-4)))
+            kw = {k: v for k, v in self.optimizer_config.items() if k != "lr"}
+            encoder_params, backbone_params = [], []
+            for name, param in self.ddpm.named_parameters():
+                is_encoder_side = (
+                    ".encoders." in name
+                    or name.endswith("model.embedding.weight")
+                    or name.endswith("model.embedding_out.weight")
+                    or name.endswith("model.embedding_out.bias")
+                    or name.endswith("model.neighbor_emb.embedding.weight")
+                )
+                (encoder_params if is_encoder_side else backbone_params).append(param)
+            optimizer = torch.optim.AdamW(
+                [
+                    {"params": encoder_params, "lr": encoder_lr},
+                    {"params": backbone_params, "lr": backbone_lr},
+                ],
+                **kw,
+            )
+            return optimizer
+        optimizer = torch.optim.AdamW(
+            self.ddpm.parameters(),
+            **self.optimizer_config
+        )
+        if self.training_config["lr_schedule_type"] is None:
+            return optimizer
+        scheduler_func = LR_SCHEDULER[self.training_config["lr_schedule_type"]]
+        scheduler = scheduler_func(
+            optimizer=optimizer,
+            **self.training_config["lr_schedule_config"],
+        )
+        return [optimizer], [scheduler]
+
+    def _setup_bh(self, stage: Optional[str], device: str) -> None:
+        """BH (``bh_rtp.v1``) setup: clean rows only, sparse graph, edge sampler."""
+        sampling_config = self.training_config.get("sampler_config", {})
+        if sampling_config.get("mode") == "edge" and "graph_config" not in sampling_config:
+            sampling_config = dict(sampling_config)
+            sampling_config["graph_config"] = self.graph_config
+            self.training_config["sampler_config"] = sampling_config
+        if stage == "fit":
+            self.train_dataset = self._make_bh_dataset(
+                "train", swapping_react_prod=bool(self.training_config.get("swapping_react_prod", True))
+            )
+            self.val_dataset = self._make_bh_dataset("val", swapping_react_prod=False)
+            self.val_dataset_no_swap = self.val_dataset
+            if self.training_config.get("use_sampler", True):
+                sampler_config = dict(self.training_config["sampler_config"])
+                sampler_config["max_batch"] = int(
+                    self.training_config.get("validation_sample_max_batches", 8)
+                )
+                # validation sampler: plain sequential batches (fixed max_batch)
+                self.val_loader_no_swap = self._make_dataloader(self.val_dataset_no_swap, sampler_config, shuffle=False)
+            else:
+                self.val_loader_no_swap = DataLoader(
+                    self.val_dataset_no_swap,
+                    int(self.training_config.get("bz", 4)),
+                    shuffle=False,
+                    num_workers=int(self.training_config.get("num_workers", 0)),
+                    collate_fn=self.val_dataset_no_swap.collate_fn,
+                )
+        elif stage == "test":
+            self.test_dataset = self._make_bh_dataset("test", swapping_react_prod=False)
+        else:
+            raise NotImplementedError
+
+    def _make_dataloader(self, dataset, sampler_config: Dict, shuffle: bool) -> DataLoader:
+        config = dict(sampler_config)
+        mode = config.get("mode", "node")
+        if mode == "edge" and not hasattr(dataset, "edge_counts"):
+            from reactot.utils.sparse_graph import edge_counts_for_dataset
+            dataset.edge_counts = edge_counts_for_dataset(dataset, config.get("graph_config", self.graph_config))
+        if shuffle and "shuffle" not in config:
+            config["shuffle"] = True
+        sampler = DynamicBatchSampler(dataset=dataset, **config)
+        return DataLoader(
+            dataset,
+            batch_sampler=sampler,
+            num_workers=int(self.training_config.get("num_workers", 0)),
+            collate_fn=dataset.collate_fn,
+        )
+
     def train_dataloader(self, bz: Optional[int] = None) -> DataLoader:
+        if self.process_type == "BHRTP":
+            sampler_config = dict(self.training_config.get("sampler_config", {}))
+            return self._make_dataloader(
+                self.train_dataset, sampler_config, shuffle=bool(sampler_config.get("shuffle", True))
+            )
         if self.training_config["use_sampler"]:
             sampler = DynamicBatchSampler(
                 dataset=self.train_dataset,
@@ -999,6 +1102,9 @@ class SBModule(LightningModule):
         )
 
     def val_dataloader(self, bz: Optional[int] = None, shuffle: bool = True,) -> DataLoader:
+        if self.process_type == "BHRTP":
+            sampler_config = dict(self.training_config.get("sampler_config", {}))
+            return self._make_dataloader(self.val_dataset, sampler_config, shuffle=False)
         if self.training_config["use_sampler"]:
             _config = self.training_config["sampler_config"].copy()
             _config["max_num"] = int(_config["max_num"] * 3)
@@ -1022,6 +1128,10 @@ class SBModule(LightningModule):
         )
 
     def test_dataloader(self, bz: Optional[int] = None) -> DataLoader:
+        if self.process_type == "BHRTP":
+            sampler_config = dict(self.training_config.get("sampler_config", {}))
+            sampler_config["shuffle"] = False
+            return self._make_dataloader(self.test_dataset, sampler_config, shuffle=False)
         bz = bz or self.training_config["bz"]
         return DataLoader(
             self.test_dataset,

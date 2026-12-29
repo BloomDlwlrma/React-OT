@@ -1,6 +1,7 @@
 import warnings
 from typing import Iterator, List, Optional
 
+import numpy as np
 import torch
 
 from torch.utils.data import Dataset, RandomSampler
@@ -58,15 +59,21 @@ class DynamicBatchSampler(Sampler):
         if not isinstance(max_num, int) or max_num <= 0:
             raise ValueError(f"`max_num` should be a positive integer value "
                              "(got {max_num}).")
-        self.mode_avail =  ['node', 'node^2']
+        self.mode_avail =  ['node', 'node^2', 'edge']
         self.mode_calc_map = {
             "node": self.node_calc,
             "node^2": self.node_square_calc,
+            "edge": self.edge_calc,
         }
-        
+
         if not mode in self.mode_avail:
-            raise ValueError(f"mode {self.mode} is not available.")
+            raise ValueError(f"mode {mode} is not available.")
         self.mode_calc = self.mode_calc_map[mode]
+        self.edge_counts = None
+        if mode == "edge":
+            if dataset is None:
+                raise ValueError("mode='edge' requires a dataset exposing edge counts")
+            self.edge_counts = self._resolve_edge_counts(dataset)
 
         if num_steps is None:
             num_steps = len(dataset)
@@ -91,9 +98,33 @@ class DynamicBatchSampler(Sampler):
             )
         
         self.batch_size = self.max_num // 400
-        if self.max_batch is None:
+        if self.max_batch is None and mode != "edge":
+            # Upstream node/node^2 heuristic: assume ~400 nodes per sample.
+            # In edge mode the budget is in directed edges (not nodes), so the
+            # node-based heuristic would cap an epoch at ~7 micro batches; leave
+            # max_batch as None (iterate the whole dataset once per epoch).
             self.max_batch = len(dataset) // self.batch_size
-        
+
+    def __len__(self):
+        if self.max_batch is not None:
+            return self.max_batch
+        if self.mode == "edge" and self.edge_counts is not None:
+            total_edges = int(np.sum(self.edge_counts))
+            return max(1, int(np.ceil(total_edges / float(self.max_num))))
+        return max(1, len(self.sampler) // max(1, int(self.batch_size)))
+
+    @staticmethod
+    def _resolve_edge_counts(dataset):
+        """Per-index directed edge counts for ``mode='edge'``."""
+        if hasattr(dataset, "edge_counts"):
+            return dataset.edge_counts
+        if hasattr(dataset, "base"):
+            raise ValueError("edge mode requires dataset.edge_counts (use the BH graph sampler hook)")
+        return None
+
+    def edge_calc(self, x):
+        return int(x)
+
     @staticmethod
     def node_calc(x):
         return x
@@ -107,8 +138,13 @@ class DynamicBatchSampler(Sampler):
         batch_n = 0
         num_batch = 0
         for idx in self.sampler:
-            data = self.dataset[idx]
-            n = self.mode_calc(data["size_0"].item())
+            if self.mode == "edge":
+                if self.edge_counts is None:
+                    raise ValueError("edge mode requires per-sample edge counts (dataset.edge_counts)")
+                n = int(self.edge_counts[idx])
+            else:
+                data = self.dataset[idx]
+                n = self.mode_calc(data["size_0"].item())
 
             if len(batch) and batch_n + n > self.max_num:
                 # Mini-batch filled
@@ -137,6 +173,3 @@ class DynamicBatchSampler(Sampler):
         
         if not self.drop_last and len(batch):
             yield batch
-
-    def __len__(self) -> int:
-        return self.max_batch
