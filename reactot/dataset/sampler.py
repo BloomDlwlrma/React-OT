@@ -4,7 +4,7 @@ from typing import Iterator, List, Optional
 import numpy as np
 import torch
 
-from torch.utils.data import Dataset, RandomSampler
+from torch.utils.data import Dataset, RandomSampler, SequentialSampler
 from torch.utils.data.sampler import Sampler, BatchSampler
 from torch.utils.data.distributed import DistributedSampler
 
@@ -44,14 +44,14 @@ class DynamicBatchSampler(Sampler):
             it is be ambiguous. (default: :obj:`None`)
     """
     def __init__(
-        self, 
+        self,
         dataset: Dataset,
-        max_num: int, 
+        max_num: int,
         mode: str = 'node',
-        shuffle: bool = False, 
+        shuffle: bool = False,
         skip_too_big: bool = False,
         num_steps: Optional[int] = None,
-        drop_last: bool = True,
+        drop_last: Optional[bool] = None,
         max_batch: Optional[int] = None,
         ddp: bool = False,
         **kwargs
@@ -69,6 +69,11 @@ class DynamicBatchSampler(Sampler):
         if not mode in self.mode_avail:
             raise ValueError(f"mode {mode} is not available.")
         self.mode_calc = self.mode_calc_map[mode]
+        if drop_last is None:
+            # Edge mode must visit every reaction exactly once per epoch (the
+            # last partial batch is kept); upstream node/node^2 keeps its
+            # original drop_last=True behaviour.
+            drop_last = False if mode == "edge" else True
         self.edge_counts = None
         if mode == "edge":
             if dataset is None:
@@ -87,16 +92,19 @@ class DynamicBatchSampler(Sampler):
         self.num_steps = num_steps
         self.drop_last = drop_last
         self.max_batch = max_batch
-        if not ddp:
-            self.sampler = RandomSampler(
-                dataset, 
-                generator=torch.Generator().manual_seed(42),
-            )
-        else:
+        if ddp:
             self.sampler = DistributedSampler(
                 dataset, shuffle=shuffle, seed=42,
             )
-        
+        elif shuffle:
+            self.sampler = RandomSampler(
+                dataset,
+                generator=torch.Generator().manual_seed(42),
+            )
+        else:
+            # validation / test must be sequential and deterministic
+            self.sampler = SequentialSampler(dataset)
+
         self.batch_size = self.max_num // 400
         if self.max_batch is None and mode != "edge":
             # Upstream node/node^2 heuristic: assume ~400 nodes per sample.

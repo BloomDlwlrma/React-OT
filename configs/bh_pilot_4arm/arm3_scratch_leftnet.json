@@ -10,7 +10,7 @@
     "nfe": 25,
     "ot_ode": true,
     "pd_bond_tolerance_angstrom": 0.35,
-    "pd_coordination_ratio": 1.25,
+    "pd_coordination_ratio": 1.45,
     "repaint_jump_length": 5,
     "repaint_resamplings": 5,
     "resamplings": 1,
@@ -79,6 +79,7 @@
     "remove_h": false,
     "sampler_config": {
       "ddp": false,
+      "drop_last": false,
       "max_batch": null,
       "max_num": 150000,
       "mode": "edge",
@@ -87,7 +88,7 @@
     "seed": 42,
     "split": "train",
     "stage_one_epochs": 0,
-    "stage_two_epochs": 0,
+    "stage_two_epochs": 120,
     "swapping_react_prod": true,
     "train_input_projections_stage_one": true,
     "use_sampler": true,
@@ -95,6 +96,8 @@
     "validation_sample_every_n_epochs": 5,
     "validation_sample_max_batches": 8,
     "validation_sample_max_reactions": 8,
-    "validation_sample_nfe": 25
+    "validation_sample_nfe": 25,
+    "z_feature_mode": "scaled",
+    "z_feature_scale": 53.0
   }
 }

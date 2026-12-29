@@ -91,8 +91,9 @@ class StageSchedulerCallback(Callback):
             # widened input projection rows if any) trainable.
             for name, param in backbone.named_parameters():
                 is_input_projection = name in (
-                    "embedding.weight", "embedding_out.weight",
-                    "neighbor_emb.embedding.weight", "embedding_out.bias",
+                    "embedding.weight", "embedding.bias", "embedding_out.weight",
+                    "embedding_out.bias", "neighbor_emb.embedding.weight",
+                    "neighbor_emb.embedding.bias",
                 )
                 param.requires_grad = bool(is_input_projection and train_cfg.get("train_input_projections_stage_one", True))
             for param in dynamics.encoders.parameters():
@@ -308,38 +309,74 @@ def compute_accumulate_grad_batches(cfg: Dict[str, Any], module: SBModule, outpu
 # Convergence check at chunk boundaries + time-capped chunk training
 # ---------------------------------------------------------------------------
 def read_val_loss_trend(log_dir: Path) -> Dict[str, Any]:
-    """Read the CSVLogger metrics and summarise the val_loss trend."""
-    metrics_csv = log_dir / "bh_pilot" / "version_0" / "metrics.csv"
-    if not metrics_csv.is_file():
-        # find the latest version_* dir
-        candidates = sorted(log_dir.glob("bh_pilot/version_*/metrics.csv"))
-        if not candidates:
-            return {"epochs": [], "val_loss": [], "val_rmsd_all_atom": []}
-        metrics_csv = candidates[-1]
+    """Read the CSVLogger metrics across all ``version_*`` runs and summarise the trend.
+
+    Every chunk creates a new ``version_N`` directory; the trend must aggregate
+    all of them (not just the stale ``version_0``). Rows are de-duplicated by
+    epoch, keeping the last occurrence (the newest version wins).
+    """
     import csv
-    epochs, val_loss, val_rmsd = [], [], []
-    with open(metrics_csv, newline="") as handle:
-        for row in csv.DictReader(handle):
-            if row.get("val_loss"):
-                epochs.append(int(float(row["epoch"])))
-                val_loss.append(float(row["val_loss"]))
-            if row.get("val_rmsd_all_atom"):
-                val_rmsd.append((int(float(row["epoch"])), float(row["val_rmsd_all_atom"])))
-    return {"epochs": epochs, "val_loss": val_loss, "val_rmsd_all_atom": val_rmsd}
+    import re
+
+    versions = []
+    for path in log_dir.glob("*/version_*/metrics.csv"):
+        match = re.search(r"version_(\d+)", str(path))
+        if match:
+            versions.append((int(match.group(1)), path))
+    if not versions:
+        return {"epochs": [], "val_loss": [], "val_rmsd_all_atom": []}
+    versions.sort()
+    val_loss_by_epoch: Dict[int, float] = {}
+    val_rmsd_by_epoch: Dict[int, float] = {}
+    for _version, metrics_csv in versions:
+        with open(metrics_csv, newline="") as handle:
+            for row in csv.DictReader(handle):
+                if row.get("val_loss"):
+                    val_loss_by_epoch[int(float(row["epoch"]))] = float(row["val_loss"])
+                if row.get("val_rmsd_all_atom"):
+                    val_rmsd_by_epoch[int(float(row["epoch"]))] = float(row["val_rmsd_all_atom"])
+    epochs = sorted(val_loss_by_epoch)
+    return {
+        "epochs": epochs,
+        "val_loss": [val_loss_by_epoch[e] for e in epochs],
+        "val_rmsd_all_atom": [(e, val_rmsd_by_epoch[e]) for e in sorted(val_rmsd_by_epoch)],
+    }
+
+
+CONVERGENCE_WINDOW_EPOCHS = 5
+CONVERGENCE_RELATIVE_EPS = 0.01
+
+
+def is_converged(val_loss: Sequence[float], window: int = CONVERGENCE_WINDOW_EPOCHS,
+                 relative_eps: float = CONVERGENCE_RELATIVE_EPS) -> Dict[str, Any]:
+    """Convergence criterion: no meaningful relative improvement over the trailing window.
+
+    ``window`` = number of trailing validation epochs considered; converged when
+    the last loss improves on the best loss of the preceding ``window - 1``
+    epochs by less than ``relative_eps`` (fraction) - i.e.
+    ``abs(relative_improvement) < relative_eps``, so a worsening plateau (a
+    large negative improvement) is NOT converged. Fewer than ``window`` epochs
+    is never converged.
+    """
+    if len(val_loss) < window:
+        return {"converged": False, "relative_improvement": None, "window": window,
+                "relative_eps": relative_eps}
+    tail = val_loss[-(window):]
+    reference = min(tail[:-1])
+    current = tail[-1]
+    if reference <= 0:
+        rel = 0.0
+    else:
+        rel = float((reference - current) / reference)
+    return {"converged": bool(abs(rel) < relative_eps), "relative_improvement": rel,
+            "window": window, "relative_eps": relative_eps}
 
 
 def run_convergence_check(output_dir: Path, chunk_epochs: int) -> Dict[str, Any]:
     """Print/return the val-loss trend at a chunk boundary."""
     trend = read_val_loss_trend(output_dir / "lightning_logs")
     val_loss = trend["val_loss"]
-    converged = False
-    rel_improvement = None
-    if len(val_loss) >= 2:
-        prev = val_loss[-2]
-        cur = val_loss[-1]
-        best = min(val_loss)
-        rel_improvement = float((best - cur) / abs(best)) if best != 0 else 0.0
-        converged = bool(rel_improvement <= 0.0)
+    criterion = is_converged(val_loss)
     report = {
         "chunk_epochs": int(chunk_epochs),
         "n_val_epochs": len(val_loss),
@@ -348,7 +385,10 @@ def run_convergence_check(output_dir: Path, chunk_epochs: int) -> Dict[str, Any]
         "val_loss_best": min(val_loss) if val_loss else None,
         "val_loss_trend_last_5": val_loss[-5:],
         "val_rmsd_all_atom_trend": trend["val_rmsd_all_atom"][-5:],
-        "converged": converged,
+        "converged": criterion["converged"],
+        "relative_improvement": criterion["relative_improvement"],
+        "convergence_window_epochs": criterion["window"],
+        "convergence_relative_eps": criterion["relative_eps"],
     }
     print("CONVERGENCE_CHECK", json.dumps(report, sort_keys=True))
     return report
@@ -429,6 +469,39 @@ class ValidationRmsdCallback(Callback):
             print(f"VAL_RMSD_READOUT_FAILED epoch={epoch}: {exc}")
 
 
+def default_trainer_max_epochs(cfg: Dict[str, Any], start_epoch: int = 0,
+                               return_info: bool = False, max_epochs_override: Optional[int] = None):
+    """Compute the Lightning ``max_epochs`` for the current resumable chunk.
+
+    Policy (locked): each chunk trains at most
+    ``min(chunk_max_epochs, total_max_epochs - start_epoch)`` epochs and is
+    additionally wall-clock capped by ``chunk_max_seconds``. The arm's total
+    epoch budget is ``min(max_epochs, stage_one_epochs + stage_two_epochs)``.
+
+    Returns the trainer max_epochs (absolute epoch count, so a resumed chunk
+    stops at the chunk boundary), or the full info dict when ``return_info``.
+    """
+    tc = cfg["training_config"]
+    total_max_epochs = int(max_epochs_override if max_epochs_override is not None else tc.get("max_epochs", 100))
+    stage_one = int(tc.get("stage_one_epochs", 0))
+    stage_two = int(tc.get("stage_two_epochs", 0))
+    if stage_one + stage_two > 0:
+        total_max_epochs = min(total_max_epochs, stage_one + stage_two)
+    chunk_max_epochs = int(tc.get("chunk_max_epochs", 50))
+    remaining = max(0, total_max_epochs - start_epoch)
+    chunk_epochs = min(chunk_max_epochs, remaining) if remaining > 0 else 0
+    trainer_max_epochs = start_epoch + chunk_epochs
+    if return_info:
+        return {
+            "total_max_epochs": total_max_epochs,
+            "chunk_epochs": chunk_epochs,
+            "trainer_max_epochs": trainer_max_epochs,
+            "start_epoch": start_epoch,
+            "chunk_max_epochs": chunk_max_epochs,
+        }
+    return trainer_max_epochs
+
+
 # ---------------------------------------------------------------------------
 # Trainer
 # ---------------------------------------------------------------------------
@@ -455,6 +528,18 @@ def build_trainer(module: SBModule, cfg: Dict[str, Any], output_dir: Path,
         StageSchedulerCallback(stage_one_epochs=int(training_cfg.get("stage_one_epochs", 0))),
         EffectiveBatchAccumulationCallback(),
     ]
+    if bool(training_cfg.get("ema", False)):
+        # EMA of the trainable parameters (upstream EMACallback; decay is the
+        # standard weight kept on the old EMA, ema_new = decay*ema + (1-decay)*w).
+        # The callback swaps the EMA weights into the module for validation and
+        # copies them back into the module at the end of training; the saved
+        # checkpoints carry the EMA state through ``EMACallback.state_dict``.
+        from reactot.trainer.ema import EMACallback
+
+        callbacks.append(EMACallback(
+            pl_module=module,
+            decay=float(training_cfg.get("ema_decay", 0.999)),
+        ))
     # Early stopping patience is bounded by the scheduler's max epochs (never
     # "never fires"); the default config also uses a fixed epoch budget.
     patience_cfg = training_cfg.get("early_stopping_patience")
@@ -512,6 +597,7 @@ def run_training(cfg: Dict[str, Any], output_dir: Optional[str], pretrained_chec
         cfg_path.write_text(json.dumps(cfg, indent=2, sort_keys=True), encoding="utf-8")
 
     pl.seed_everything(int(cfg["training_config"].get("seed", 42)), workers=True)
+    start_epoch = 0
     if resume_from:
         # Resume from a Lightning checkpoint: the checkpoint's hyper_parameters
         # carry the same graph config; fail loudly if they disagree.
@@ -521,6 +607,7 @@ def run_training(cfg: Dict[str, Any], output_dir: Optional[str], pretrained_chec
             raise ValueError(f"resume checkpoint graph_config {ckpt_graph} != config {cfg['graph_config']}")
         if ckpt_meta.get("arm_name", cfg["arm_name"]) not in (cfg["arm_name"], None):
             raise ValueError("resume checkpoint arm mismatch")
+        start_epoch = int(ckpt_meta.get("epoch", 0)) + 1
         module = SBModule.load_from_checkpoint(resume_from, map_location="cpu")
         module.train()
         transfer_report = None
@@ -529,9 +616,21 @@ def run_training(cfg: Dict[str, Any], output_dir: Optional[str], pretrained_chec
     module.train()
     param_counts = count_module_parameters(module)
 
+    # Resumable chunk policy: each chunk trains at most
+    # min(chunk_max_epochs, remaining epochs) and at most chunk_max_seconds
+    # wall-clock (default cap 50 epochs / 12 h, locked owner policy).
+    chunk_info = default_trainer_max_epochs(cfg, start_epoch=start_epoch, return_info=True,
+                                            max_epochs_override=max_epochs)
+    total_max_epochs = chunk_info["total_max_epochs"]
+    chunk_epochs = chunk_info["chunk_epochs"]
+    trainer_max_epochs = chunk_info["trainer_max_epochs"]
+    if chunk_seconds is None:
+        chunk_seconds = float(cfg["training_config"].get("chunk_max_seconds", 43200))
+    chunk_seconds = min(float(chunk_seconds), float(cfg["training_config"].get("chunk_max_seconds", 43200)))
+
     accum_info = compute_accumulate_grad_batches(cfg, module, out)
     trainer = build_trainer(module, cfg, out, accum_info["accumulate_grad_batches"],
-                            max_epochs=max_epochs, precision=precision,
+                            max_epochs=trainer_max_epochs, precision=precision,
                             chunk_seconds=chunk_seconds, validate_rmsd_every=validate_rmsd_every)
 
     summary: Dict[str, Any] = {
@@ -543,9 +642,11 @@ def run_training(cfg: Dict[str, Any], output_dir: Optional[str], pretrained_chec
         "transfer_summary": getattr(module, "transfer_report_summary", None),
         "accumulation": accum_info,
         "precision": precision,
-        "max_epochs": int(max_epochs if max_epochs is not None else cfg["training_config"].get("max_epochs", 100)),
-        "resume_from": resume_from,
+        "max_epochs": total_max_epochs,
+        "chunk_start_epoch": start_epoch,
+        "chunk_epochs_this_chunk": chunk_epochs,
         "chunk_seconds": chunk_seconds,
+        "resume_from": resume_from,
         "config": cfg,
     }
     t0 = time.time()
@@ -554,7 +655,10 @@ def run_training(cfg: Dict[str, Any], output_dir: Optional[str], pretrained_chec
     summary["best_checkpoint"] = trainer.checkpoint_callback.best_model_path
     summary["best_val_loss"] = float(trainer.checkpoint_callback.best_model_score or float("nan"))
     summary["last_checkpoint"] = trainer.checkpoint_callback.last_model_path
-    summary["convergence_check"] = run_convergence_check(out, chunk_epochs=int(trainer.current_epoch))
+    summary["epochs_trained_this_chunk"] = int(trainer.current_epoch) - start_epoch
+    summary["convergence_check"] = run_convergence_check(
+        out, chunk_epochs=int(trainer.current_epoch) - start_epoch
+    )
     (out / "train_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8")
     return summary
 

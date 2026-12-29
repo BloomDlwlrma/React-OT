@@ -1000,9 +1000,11 @@ class SBModule(LightningModule):
                 is_encoder_side = (
                     ".encoders." in name
                     or name.endswith("model.embedding.weight")
+                    or name.endswith("model.embedding.bias")
                     or name.endswith("model.embedding_out.weight")
                     or name.endswith("model.embedding_out.bias")
                     or name.endswith("model.neighbor_emb.embedding.weight")
+                    or name.endswith("model.neighbor_emb.embedding.bias")
                 )
                 (encoder_params if is_encoder_side else backbone_params).append(param)
             optimizer = torch.optim.AdamW(
@@ -1065,8 +1067,9 @@ class SBModule(LightningModule):
         if mode == "edge" and not hasattr(dataset, "edge_counts"):
             from reactot.utils.sparse_graph import edge_counts_for_dataset
             dataset.edge_counts = edge_counts_for_dataset(dataset, config.get("graph_config", self.graph_config))
-        if shuffle and "shuffle" not in config:
-            config["shuffle"] = True
+        # The caller decides shuffle/sequential order (train shuffled, val/test
+        # strictly sequential); never inherit the training shuffle flag here.
+        config["shuffle"] = bool(shuffle)
         sampler = DynamicBatchSampler(dataset=dataset, **config)
         return DataLoader(
             dataset,
@@ -1230,6 +1233,17 @@ class SBModule(LightningModule):
             return res, rmsds
         return res
 
+    def _legacy_eval_enabled(self) -> bool:
+        """Whether the upstream Transition1x inline eval hooks run.
+
+        The legacy ``eval_sample_batch`` path uses ``batch_rmsd_sb`` which casts
+        the last node-feature column (``xh[:, -1]``) to an atomic number; for
+        ``BHRTP`` that column is the scaled-Z feature (``Z/53``), not an integer
+        ``Z``, so the legacy hooks would crash. For BH the validation RMSD is
+        produced by ``ValidationRmsdCallback`` instead.
+        """
+        return self.process_type != "BHRTP"
+
     def training_step(self, batch, batch_idx):
         info = self.compute_loss(batch)
         # Pop the raw loss tensor out before logging the scalar entries.
@@ -1237,7 +1251,7 @@ class SBModule(LightningModule):
         for k, v in info.items():
             self.log(f"tr_{k}", v.item(), rank_zero_only=True)
 
-        if (self.current_epoch + 1) % self.eval_epochs == 0 and batch_idx == 0:
+        if self._legacy_eval_enabled() and (self.current_epoch + 1) % self.eval_epochs == 0 and batch_idx == 0:
             if self.trainer.is_global_zero:
                 print("evaluation on samping for training batch...", batch[0][0]["size"].shape, batch_idx)
             res = self.eval_sample_batch(batch)
@@ -1256,7 +1270,7 @@ class SBModule(LightningModule):
         for k, v in info.items():
             ip[f"{prefix}_{k}"] = v.item()
 
-        if (self.current_epoch + 1) % self.eval_epochs == 0 and batch_idx == 0:
+        if self._legacy_eval_enabled() and (self.current_epoch + 1) % self.eval_epochs == 0 and batch_idx == 0:
             if self.trainer.is_global_zero:
                 print("evaluation on samping for validation batch...", batch[0][0]["size"].shape, batch_idx)
             res = self.eval_sample_batch(batch)
@@ -1289,7 +1303,7 @@ class SBModule(LightningModule):
         for k, v in val_epoch_metrics.items():
             self.log(k, v, sync_dist=True)
 
-        if self.current_epoch % 10 == 0 and self.current_epoch > 1:  # this is hard coded.
+        if self._legacy_eval_enabled() and self.current_epoch % 10 == 0 and self.current_epoch > 1:  # this is hard coded.
             _, rmsds = self.eval_rmsd(
                 self.val_loader_no_swap,
                 write_xyz=False,

@@ -65,6 +65,9 @@ TRAINING_DEFAULTS: Dict[str, Any] = {
     "split": "train",
     "condition_nf": 6,
     "remove_h": False,
+    # Atomic-number feature: 12 one-hot + Z/z_feature_scale (no raw-Z spike)
+    "z_feature_mode": "scaled",
+    "z_feature_scale": 53.0,
     "bz": 4,  # per-step micro batch (dynamic sampler overrides)
     "num_workers": 0,
     "clip_grad": True,
@@ -79,15 +82,18 @@ TRAINING_DEFAULTS: Dict[str, Any] = {
         "mode": "edge",
         "shuffle": True,
         "ddp": False,
+        "drop_last": False,
         "max_batch": None,
     },
     # Effective batch size through gradient accumulation
     "effective_batch_size": 16,
     # Mixed precision
     "precision": "bf16-mixed",
-    # Two-stage transfer schedule
+    # Two-stage transfer schedule: Stage 1 = encoder warmup for the first
+    # stage_one_epochs epochs; Stage 2 = full fine-tune for stage_two_epochs
+    # epochs (the total epoch budget is min(max_epochs, stage_one + stage_two)).
     "stage_one_epochs": 15,
-    "stage_two_epochs": 0,
+    "stage_two_epochs": 45,
     "max_epochs": 100,
     "encoder_learning_rate": 3e-4,
     "backbone_learning_rate": 5e-5,
@@ -121,7 +127,7 @@ EVALUATION_PROTOCOL_DEFAULTS: Dict[str, Any] = {
     "repaint_jump_length": 5,
     "determinism_check_repeats": 2,
     "use_permutation_search": False,
-    "pd_coordination_ratio": 1.25,
+    "pd_coordination_ratio": 1.45,
     "pd_bond_tolerance_angstrom": 0.35,
     "clash_distance_threshold": 0.8,
     "seed_sweep_draws": 0,
@@ -149,7 +155,7 @@ ARM_SPECS: Dict[str, Dict[str, Any]] = {
         "radial_basis": "exponential",
         "radial_r_min": 0.8,
         "radial_r_max": 6.0,
-        "stages": {"stage_one_epochs": 15, "stage_two_epochs": 0, "max_epochs": 60},
+        "stages": {"stage_one_epochs": 15, "stage_two_epochs": 45, "max_epochs": 60},
     },
     "arm1_radius6_transfer": {
         "description": "6 A radius aligned transfer (embed_dim=6, pretrained exp(-r) RBF)",
@@ -159,7 +165,7 @@ ARM_SPECS: Dict[str, Dict[str, Any]] = {
         "radial_basis": "exponential",
         "radial_r_min": 0.8,
         "radial_r_max": 6.0,
-        "stages": {"stage_one_epochs": 15, "stage_two_epochs": 0, "max_epochs": 60},
+        "stages": {"stage_one_epochs": 15, "stage_two_epochs": 45, "max_epochs": 60},
     },
     "arm2_widened_linear_rbf_transfer": {
         "description": "widened embed_dim=16 + linear Gaussian RBF [0.8, 6.0] A (num_rbf=96) transfer on winning graph",
@@ -169,7 +175,7 @@ ARM_SPECS: Dict[str, Dict[str, Any]] = {
         "radial_basis": "linear_gaussian",
         "radial_r_min": 0.8,
         "radial_r_max": 6.0,
-        "stages": {"stage_one_epochs": 20, "stage_two_epochs": 20, "max_epochs": 120},
+        "stages": {"stage_one_epochs": 20, "stage_two_epochs": 100, "max_epochs": 120},
     },
     "arm3_scratch_leftnet": {
         "description": "random-init from-scratch LEFTNet control (embed_dim=16, linear Gaussian RBF) on winning graph",
@@ -179,7 +185,7 @@ ARM_SPECS: Dict[str, Dict[str, Any]] = {
         "radial_basis": "linear_gaussian",
         "radial_r_min": 0.8,
         "radial_r_max": 6.0,
-        "stages": {"stage_one_epochs": 0, "stage_two_epochs": 0, "max_epochs": 120},
+        "stages": {"stage_one_epochs": 0, "stage_two_epochs": 120, "max_epochs": 120},
     },
 }
 
