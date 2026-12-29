@@ -151,6 +151,10 @@ class DDPMModule(LightningModule):
             self.gradnorm_queue = utils.Queue()
             self.gradnorm_queue.add(3000)
         self.save_hyperparameters()
+        # Per-epoch output buffers consumed by the PL 2.x *_epoch_end hooks.
+        self._train_step_outputs = []
+        self._val_step_outputs = []
+        self._test_step_outputs = []
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(
@@ -402,7 +406,10 @@ class DDPMModule(LightningModule):
         loss = nll.mean(0)
 
         self.log("train-totloss", loss, rank_zero_only=True)
-        for k, v in info.items():
+        # `info` mixes floats and tensors (rmsd is Tensor or float), which PL 2.x
+        # rejects when it inspects the training_step dict output; pop them out.
+        for k in list(info.keys()):
+            v = info.pop(k)
             self.log(f"train-{k}", v, rank_zero_only=True)
 
         if (self.current_epoch + 1) % self.eval_epochs == 0 and batch_idx == 0:
@@ -412,8 +419,8 @@ class DDPMModule(LightningModule):
             info["rmsd"], info["rmsd-median"] = rmsd_mean, rmsd_median
         else:
             info["rmsd"], info["rmsd-median"] = np.nan, np.nan
-        info["loss"] = loss
-        return info
+        self._train_step_outputs.append(info)
+        return loss
 
     @torch.no_grad()
     def _shared_eval(self, batch, batch_idx, prefix, *args):
@@ -434,12 +441,20 @@ class DDPMModule(LightningModule):
         return info_prefix
 
     def validation_step(self, batch, batch_idx, *args):
-        return self._shared_eval(batch, batch_idx, "val", *args)
+        info_prefix = self._shared_eval(batch, batch_idx, "val", *args)
+        self._val_step_outputs.append(info_prefix)
+        return info_prefix
 
     def test_step(self, batch, batch_idx, *args):
-        return self._shared_eval(batch, batch_idx, "test", *args)
+        info_prefix = self._shared_eval(batch, batch_idx, "test", *args)
+        self._test_step_outputs.append(info_prefix)
+        return info_prefix
 
-    def validation_epoch_end(self, val_step_outputs):
+    def on_validation_epoch_end(self):
+        val_step_outputs = self._val_step_outputs
+        self._val_step_outputs = []
+        if not val_step_outputs:
+            return
         val_epoch_metrics = average_over_batch_metrics(val_step_outputs)
         if self.trainer.is_global_zero:
             pretty_print(self.current_epoch, val_epoch_metrics, prefix="val")
@@ -447,7 +462,23 @@ class DDPMModule(LightningModule):
         for k, v in val_epoch_metrics.items():
             self.log(k, v, sync_dist=True)
 
-    def training_epoch_end(self, outputs) -> None:
+    def on_test_epoch_end(self):
+        test_step_outputs = self._test_step_outputs
+        self._test_step_outputs = []
+        if not test_step_outputs:
+            return
+        test_epoch_metrics = average_over_batch_metrics(test_step_outputs)
+        if self.trainer.is_global_zero:
+            pretty_print(self.current_epoch, test_epoch_metrics, prefix="test")
+        test_epoch_metrics.update({"epoch": self.current_epoch})
+        for k, v in test_epoch_metrics.items():
+            self.log(k, v, sync_dist=True)
+
+    def on_train_epoch_end(self) -> None:
+        outputs = self._train_step_outputs
+        self._train_step_outputs = []
+        if not outputs:
+            return
         epoch_metrics = average_over_batch_metrics(outputs, allowed=["rmsd", "rmsd-median"])
         self.log("train-rmsd", epoch_metrics["rmsd"], sync_dist=True)
         self.log("train-rmsd-median", epoch_metrics["rmsd-median"], sync_dist=True)
@@ -455,9 +486,8 @@ class DDPMModule(LightningModule):
     def configure_gradient_clipping(
         self,
         optimizer,
-        optimizer_idx,
-        gradient_clip_val,
-        gradient_clip_algorithm
+        gradient_clip_val=None,
+        gradient_clip_algorithm=None,
     ):
 
         if not self.clip_grad:
@@ -691,12 +721,20 @@ class ConfModule(LightningModule):
         return info_prefix
 
     def validation_step(self, batch, batch_idx, *args):
-        return self._shared_eval(batch, batch_idx, "val", *args)
+        info_prefix = self._shared_eval(batch, batch_idx, "val", *args)
+        self._val_step_outputs.append(info_prefix)
+        return info_prefix
 
     def test_step(self, batch, batch_idx, *args):
-        return self._shared_eval(batch, batch_idx, "test", *args)
+        info_prefix = self._shared_eval(batch, batch_idx, "test", *args)
+        self._test_step_outputs.append(info_prefix)
+        return info_prefix
 
-    def validation_epoch_end(self, val_step_outputs):
+    def on_validation_epoch_end(self):
+        val_step_outputs = self._val_step_outputs
+        self._val_step_outputs = []
+        if not val_step_outputs:
+            return
         val_epoch_metrics = average_over_batch_metrics(val_step_outputs)
         if self.trainer.is_global_zero:
             pretty_print(self.current_epoch, val_epoch_metrics, prefix="val")
@@ -707,9 +745,8 @@ class ConfModule(LightningModule):
     def configure_gradient_clipping(
         self,
         optimizer,
-        optimizer_idx,
-        gradient_clip_val,
-        gradient_clip_algorithm
+        gradient_clip_val=None,
+        gradient_clip_algorithm=None,
     ):
 
         if not self.clip_grad:
@@ -843,6 +880,10 @@ class SBModule(LightningModule):
             self.gradnorm_queue = utils.Queue()
             self.gradnorm_queue.add(3000)
         self.save_hyperparameters()
+        # Per-epoch output buffers consumed by the PL 2.x *_epoch_end hooks.
+        self._train_step_outputs = []
+        self._val_step_outputs = []
+        self._test_step_outputs = []
 
 
     def configure_optimizers(self):
@@ -1081,6 +1122,8 @@ class SBModule(LightningModule):
 
     def training_step(self, batch, batch_idx):
         info = self.compute_loss(batch)
+        # Pop the raw loss tensor out before logging the scalar entries.
+        loss = info.pop("loss")
         for k, v in info.items():
             self.log(f"tr_{k}", v.item(), rank_zero_only=True)
 
@@ -1092,7 +1135,8 @@ class SBModule(LightningModule):
         else:
             for k in self.eval_keys:
                 info[k] = np.nan
-        return info
+        self._train_step_outputs.append(info)
+        return loss
 
     @torch.no_grad()
     def _shared_eval(self, batch, batch_idx, prefix, *args):
@@ -1114,12 +1158,20 @@ class SBModule(LightningModule):
         return ip
 
     def validation_step(self, batch, batch_idx, *args):
-        return self._shared_eval(batch, batch_idx, "val", *args)
+        info_prefix = self._shared_eval(batch, batch_idx, "val", *args)
+        self._val_step_outputs.append(info_prefix)
+        return info_prefix
 
     def test_step(self, batch, batch_idx, *args):
-        return self._shared_eval(batch, batch_idx, "test", *args)
+        info_prefix = self._shared_eval(batch, batch_idx, "test", *args)
+        self._test_step_outputs.append(info_prefix)
+        return info_prefix
 
-    def validation_epoch_end(self, val_step_outputs):
+    def on_validation_epoch_end(self):
+        val_step_outputs = self._val_step_outputs
+        self._val_step_outputs = []
+        if not val_step_outputs:
+            return
         val_epoch_metrics = average_over_batch_metrics(val_step_outputs)
         if self.trainer.is_global_zero:
             pretty_print(self.current_epoch, val_epoch_metrics, prefix="val")
@@ -1139,7 +1191,23 @@ class SBModule(LightningModule):
             self.log("val_ep_rmsd_median", float(rmsds_median), sync_dist=True)
             self.log("val_ep_rmsd_std", float(rmsds_std), sync_dist=True)
 
-    def training_epoch_end(self, outputs) -> None:
+    def on_test_epoch_end(self):
+        test_step_outputs = self._test_step_outputs
+        self._test_step_outputs = []
+        if not test_step_outputs:
+            return
+        test_epoch_metrics = average_over_batch_metrics(test_step_outputs)
+        if self.trainer.is_global_zero:
+            pretty_print(self.current_epoch, test_epoch_metrics, prefix="test")
+        test_epoch_metrics.update({"epoch": self.current_epoch})
+        for k, v in test_epoch_metrics.items():
+            self.log(k, v, sync_dist=True)
+
+    def on_train_epoch_end(self) -> None:
+        outputs = self._train_step_outputs
+        self._train_step_outputs = []
+        if not outputs:
+            return
         epoch_metrics = average_over_batch_metrics(outputs, allowed=self.eval_keys)
         for k, v in epoch_metrics.items():
             self.log(f"tr_{k}", v, sync_dist=True)
@@ -1147,9 +1215,8 @@ class SBModule(LightningModule):
     def configure_gradient_clipping(
         self,
         optimizer,
-        optimizer_idx,
-        gradient_clip_val,
-        gradient_clip_algorithm
+        gradient_clip_val=None,
+        gradient_clip_algorithm=None,
     ):
 
         if not self.clip_grad:

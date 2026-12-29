@@ -14,7 +14,6 @@ from pytorch_lightning.strategies.ddp import DDPStrategy
 from reactot.trainer.ema import EMACallback
 from reactot.model import LEFTNet
 
-from ipdb import set_trace as debug
 import colored_traceback.always
 
 
@@ -251,7 +250,7 @@ strategy = DDPStrategy(find_unused_parameters=True)
 if strategy is not None:
     devices = list(range(torch.cuda.device_count()))
 if len(devices) == 1:
-    strategy = None
+    strategy = "auto"
 
 if training_config["ema"]:
     callbacks.append(
@@ -276,7 +275,7 @@ trainer = Trainer(
     gradient_clip_val=training_config["gradient_clip_val"],
     limit_train_batches=200,
     limit_val_batches=20,
-    replace_sampler_ddp=False,
+    use_distributed_sampler=False,
     # resume_from_checkpoint=checkpoint_path,
     # max_time="00:10:00:00",
 )

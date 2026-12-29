@@ -382,7 +382,8 @@ class EnVariationalDiffusion(nn.Module):
             for ii in range(len(representations))
         ]
 
-        # only keep first several elements
+        # only keep the leading node features (pos + atom-type one-hot + charge),
+        # derived from the configured node_nfs rather than a hardcoded 5-element vocabulary
         z_t = [_z_t[:, : self.node_nfs[0]] for _z_t in z_t]
         for ii, repr in enumerate(representations):
             representations[ii]["charge"] = representations[ii]["charge"][:, :1]
@@ -716,21 +717,26 @@ class EnVariationalDiffusion(nn.Module):
             mu=mu_x, sigma=sigma_x, masks=masks, fix_noise=fix_noise
         )
 
+        # Feature index for unnormalize() is the FEATURE_MAPPING index
+        # (pos=0, one_hot=1, charge=2), NOT the fragment index `ii`.
         pos_0 = [
-            self.normalizer.unnormalize(x0_xh[ii][:, : self.pos_dim], ii)
+            self.normalizer.unnormalize(x0_xh[ii][:, : self.pos_dim], 0)
             for ii in range(len(masks))
         ]
         cat_0 = [
-            self.normalizer.unnormalize(x0_xh[ii][:, self.pos_dim : -1], ii)
+            self.normalizer.unnormalize(x0_xh[ii][:, self.pos_dim : -1], 1)
             for ii in range(len(masks))
         ]
         charge_0 = [
-            torch.round(self.normalizer.unnormalize(x0_xh[ii][:, -1:], ii)).long()
+            torch.round(self.normalizer.unnormalize(x0_xh[ii][:, -1:], 2)).long()
             for ii in range(len(masks))
         ]
 
+        num_classes = [
+            self.node_nfs[ii] - self.pos_dim - 1 for ii in range(len(masks))
+        ]
         cat_0 = [
-            F.one_hot(torch.argmax(cat_0[ii], dim=1), self.node_nfs[ii] - 4).long()
+            F.one_hot(torch.argmax(cat_0[ii], dim=1), num_classes[ii]).long()
             for ii in range(len(masks))
         ]
         return pos_0, cat_0, charge_0
@@ -782,12 +788,33 @@ class EnVariationalDiffusion(nn.Module):
         n_frag_switch = get_n_frag_switch(fragments_nodes)
         natoms = torch.cat(fragments_nodes)
 
-        h0 = [_xh_fixed[:, self.pos_dim:].long() for _xh_fixed in xh_fixed]
+        # Keep the categorical/charge channels as floats (no `.long()` cast, which would
+        # truncate non-integer / normalized values such as formal charges or rescaled Z).
+        h0 = [_xh_fixed[:, self.pos_dim:].clone() for _xh_fixed in xh_fixed]
+
+        # Normalize xh_fixed exactly like training inputs so noised_representation
+        # and the network see the same scale as in forward().
+        normed = self.normalizer.normalize(
+            [
+                {
+                    "pos": _xh_fixed[:, : self.pos_dim],
+                    "one_hot": _xh_fixed[:, self.pos_dim : -1],
+                    "charge": _xh_fixed[:, -1:],
+                }
+                for _xh_fixed in xh_fixed
+            ]
+        )
 
         for ii, _ in enumerate(xh_fixed):
             xh_fixed[ii][:, : self.pos_dim] = utils.remove_mean_batch(
                 xh_fixed[ii][:, : self.pos_dim],
                 fragments_masks[ii],
+            )
+            # In-place: keep the caller's xh_fixed views (used by condition builders)
+            # consistent with the normalized representation fed to the network.
+            xh_fixed[ii][:, self.pos_dim:] = torch.cat(
+                [normed[ii]["one_hot"], normed[ii]["charge"]],
+                dim=1,
             )
         utils.assert_mean_zero_with_mask(
             torch.cat(
@@ -904,8 +931,14 @@ class EnVariationalDiffusion(nn.Module):
             natoms=natoms,
         )
         if self.pos_only:
-            cat = [_h0[:, : -1] for _h0 in h0]
-            charge = [_h0[:, -1:] for _h0 in h0]
+            # sample_p_xh_given_z0 un-normalizes its (overridden) categorical and
+            # charge outputs, so h0 must be un-normalized here to match.
+            cat = [
+                self.normalizer.unnormalize(_h0[:, : -1], 1) for _h0 in h0
+            ]
+            charge = [
+                self.normalizer.unnormalize(_h0[:, -1:], 2) for _h0 in h0
+            ]
         utils.assert_mean_zero_with_mask(
             torch.cat(
                 [_pos[:, : self.pos_dim] for _pos in pos],

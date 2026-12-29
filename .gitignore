@@ -1,0 +1,25 @@
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+reactot/_version.py
+.pytest_cache/
+
+# Local environments and logs
+.venv/
+wandb/
+lightning_logs/
+checkpoints/
+save_model/
+sample_traj/
+
+# Large binary artifacts (never commit data/models; storage is external)
+*.npy
+*.npz
+*.pkl
+*.pt
+*.pth
+*.h5
+
+# Keep the shipped pretrained weights tracked
+!reactot-pretrained.ckpt

@@ -21,8 +21,6 @@ from reactot.diffusion._normalizer import Normalizer, FEATURE_MAPPING
 
 from torchdiffeq import odeint
 
-from ipdb import set_trace as debug
-
 def compute_scaled_err(x, y):
     max_y = torch.max(torch.abs(y))
     return torch.mean(torch.abs((x - y) / max_y))
