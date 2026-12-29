@@ -10,6 +10,7 @@ reactot/_version.py
 wandb/
 lightning_logs/
 checkpoints/
+checkpoint/
 save_model/
 sample_traj/
 
@@ -20,6 +21,7 @@ sample_traj/
 *.pt
 *.pth
 *.h5
+*.ckpt
 
 # Keep the shipped pretrained weights tracked
 !reactot-pretrained.ckpt
