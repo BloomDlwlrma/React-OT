@@ -23,3 +23,6 @@ sample_traj/
 
 # Keep the shipped pretrained weights tracked
 !reactot-pretrained.ckpt
+
+# Owner storage policy: dataset splits stay external (not committed)
+data/bh_rtp_v1/splits/*.npz

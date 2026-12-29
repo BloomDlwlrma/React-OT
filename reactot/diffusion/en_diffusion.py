@@ -788,10 +788,6 @@ class EnVariationalDiffusion(nn.Module):
         n_frag_switch = get_n_frag_switch(fragments_nodes)
         natoms = torch.cat(fragments_nodes)
 
-        # Keep the categorical/charge channels as floats (no `.long()` cast, which would
-        # truncate non-integer / normalized values such as formal charges or rescaled Z).
-        h0 = [_xh_fixed[:, self.pos_dim:].clone() for _xh_fixed in xh_fixed]
-
         # Normalize xh_fixed exactly like training inputs so noised_representation
         # and the network see the same scale as in forward().
         normed = self.normalizer.normalize(
@@ -805,6 +801,13 @@ class EnVariationalDiffusion(nn.Module):
             ]
         )
 
+        # Keep the categorical/charge channels as floats (no `.long()` cast, which would
+        # truncate non-integer / normalized values such as formal charges or rescaled Z).
+        # h0 is in normalized space, matching the `xh` scale fed to the network.
+        h0 = [
+            torch.cat([n["one_hot"], n["charge"]], dim=1) for n in normed
+        ]
+
         for ii, _ in enumerate(xh_fixed):
             xh_fixed[ii][:, : self.pos_dim] = utils.remove_mean_batch(
                 xh_fixed[ii][:, : self.pos_dim],
@@ -812,10 +815,7 @@ class EnVariationalDiffusion(nn.Module):
             )
             # In-place: keep the caller's xh_fixed views (used by condition builders)
             # consistent with the normalized representation fed to the network.
-            xh_fixed[ii][:, self.pos_dim:] = torch.cat(
-                [normed[ii]["one_hot"], normed[ii]["charge"]],
-                dim=1,
-            )
+            xh_fixed[ii][:, self.pos_dim:] = h0[ii]
         utils.assert_mean_zero_with_mask(
             torch.cat(
                 [_xh_fixed[:, : self.pos_dim] for _xh_fixed in xh_fixed],

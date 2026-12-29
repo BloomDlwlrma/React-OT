@@ -7,7 +7,10 @@ from torch_scatter import scatter_add, scatter_mean
 
 import ase
 from ase.calculators.emt import EMT
-from ase.neb import NEB
+try:  # ase >= 3.23 moved NEB to ase.mep; keep legacy path for ase < 3.23
+    from ase.neb import NEB
+except ImportError:  # pragma: no cover - depends on installed ase version
+    from ase.mep import NEB
 from ase import Atoms
 
 

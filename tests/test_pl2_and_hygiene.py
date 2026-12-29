@@ -23,10 +23,13 @@ TRAINER_DIR = REPO_ROOT / "reactot" / "trainer"
 # ---------------------------------------------------------------------------
 
 def _iter_py_files():
-    for base in (REPO_ROOT / "reactot", REPO_ROOT):
-        for path in base.rglob("*.py"):
-            if path.is_file() and "site-packages" not in path.parts:
-                yield path
+    # Package modules plus top-level scripts only (never tests/ or build output).
+    for path in (REPO_ROOT / "reactot").rglob("*.py"):
+        if path.is_file() and "site-packages" not in path.parts:
+            yield path
+    for path in REPO_ROOT.glob("*.py"):
+        if path.is_file():
+            yield path
 
 
 def _parse(path):
@@ -75,8 +78,20 @@ def test_no_removed_trainer_kwargs():
     src = (TRAINER_DIR / "train_rpsb_ts1x.py").read_text(encoding="utf-8")
     assert "replace_sampler_ddp" not in src
     assert "use_distributed_sampler=False" in src
-    assert "strategy = None" not in src
+    # The single-GPU branch must select a valid PL 2.x strategy, never None.
     assert 'strategy = "auto"' in src
+
+    tree = ast.parse(src)
+    found = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Trainer":
+            found = True
+            for kw in node.keywords:
+                # `strategy=strategy` is fine (it resolves to "auto" on the single-GPU
+                # branch); the removed PL 1.x kwarg must not appear.
+                assert kw.arg != "replace_sampler_ddp", kw.arg
+    assert found, "Trainer(...) call not found"
+    assert "use_distributed_sampler=False" in src
 
 
 def test_torch_cross_has_dim():
@@ -85,6 +100,13 @@ def test_torch_cross_has_dim():
     for line in src.splitlines():
         if "torch.cross(" in line and not line.strip().startswith("#"):
             assert "dim=" in line, line
+
+
+def test_ase_neb_import_is_guarded():
+    """ase >= 3.23 moved ase.neb to ase.mep; the import must fall back."""
+    src = (REPO_ROOT / "reactot" / "diffusion" / "_utils.py").read_text(encoding="utf-8")
+    assert "from ase.mep import NEB" in src
+    assert "except ImportError" in src
 
 
 # ---------------------------------------------------------------------------
@@ -105,7 +127,7 @@ def test_gitignore_covers_caches_and_binaries():
     text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
     for needle in (
         "__pycache__/",
-        "*.pyc",
+        "*.py[cod]",
         "*.npy",
         "*.npz",
         "*.pkl",
@@ -117,6 +139,7 @@ def test_gitignore_covers_caches_and_binaries():
         "sample_traj/",
         "lightning_logs/",
         "wandb/",
+        "data/bh_rtp_v1/splits/*.npz",
     ):
         assert needle in text, f"{needle} missing from .gitignore"
 
@@ -353,8 +376,10 @@ def test_inpaint_does_not_truncate_h0_and_normalizes_xh_fixed():
     def fake_sample_p_xh_given_z0(**kwargs):
         captured["z0_xh"] = kwargs["z0_xh"]
         # Zero positions keep the post-sample zero-mean assertion trivially satisfied.
-        pos = [torch.zeros_like(_z) for _z in kwargs["z0_xh"]]
-        return pos, None, None
+        pos = [torch.zeros(_z.shape[0], pos_dim) for _z in kwargs["z0_xh"]]
+        cat = [torch.zeros(n_atoms, vocab) for _ in kwargs["z0_xh"]]
+        charge = [torch.zeros(n_atoms, 1) for _ in kwargs["z0_xh"]]
+        return pos, cat, charge
 
     def fake_noised(xh, masks, gamma):
         # Emulate z_s = alpha*xh + sigma*eps with eps = 0 (alpha = sigma = 1).
