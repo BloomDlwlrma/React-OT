@@ -62,12 +62,25 @@ python -m reactot.trainer.train_bh_pilot \
   --pretrained-checkpoint reactot-pretrained.ckpt \
   --data-directory "$BH_RTP_DIR" \
   --output-directory "$RUN_DIR" \
-  --max-epochs 60 --chunk-seconds 43200
+  --max-epochs 60
 ```
 
-Resuming a chunk: pass `--resume-from "$RUN_DIR/checkpoints/last.ckpt"`. Each
-chunk prints a `CONVERGENCE_CHECK {...}` JSON block (val_loss trend, best
-val_loss, val RMSD trend) and periodic `VAL_RMSD_READOUT` lines.
+Chunk policy (owner-locked): each chunk trains at most
+`min(chunk_max_epochs=50, remaining epochs)` epochs and at most 43,200 s
+(12 h) wall-clock, whichever comes first; the arm's total budget is
+`min(max_epochs, stage_one_epochs + stage_two_epochs)`. So the Stage-1 Arm-0
+command above runs epochs 0–49 then stops (chunk boundary); resume:
+`--resume-from "$RUN_DIR/checkpoints/last.ckpt"` trains epochs 50–59. Each
+chunk prints a `CONVERGENCE_CHECK {...}` JSON block aggregating the latest
+`version_N` CSVLogger run (val_loss trend, best val_loss, val RMSD trend,
+`relative_improvement` over the trailing 5-epoch window, `converged = rel < 0.01`)
+and periodic `VAL_RMSD_READOUT` lines. The training/validation/test edge
+sampler uses `drop_last=False` (every clean reaction is visited exactly once
+per epoch); validation/test loaders are sequential and unshuffled.
+
+EMA is enabled in all arm configs (`ema: true`, `ema_decay: 0.999`): the
+upstream `EMACallback` is attached by `build_trainer`, swaps the EMA weights in
+for validation, and writes EMA weights into the module at the end of training.
 
 ## Evaluation
 
@@ -81,6 +94,18 @@ python -m reactot.evaluate.evaluate_bh_pilot \
   --output-markdown "$RUN_DIR/eval/test_1shot.md"
 ```
 
-Evaluation defaults (nfe, solver, gates) come from the checkpoint
-`hyper_parameters`; a checkpoint without a `graph_config` is rejected rather
-than silently evaluated on a different graph.
+Evaluation defaults (nfe, solver, gates, `z_feature_mode`/`z_feature_scale`) come
+from the checkpoint `hyper_parameters`/`training_config`; a checkpoint without
+a `graph_config` is rejected rather than silently evaluated on a different
+graph.
+
+Gate notes:
+- `pd_coordination_ratio = 1.45` (single overall multiplier on the Cordero
+  radius sum `r_d + r_Pd`; calibrated: the 6,588 reference clean TS Pd contacts
+  have max ratio 1.3697; the builder's donor-Pd scale is 1.45).
+- `pd_bond_tolerance_angstrom = 0.35`, `clash_distance_threshold = 0.8 A`.
+- `rmsd_pd` is the Pd displacement under the all-atom Kabsch alignment (not a
+  1-atom Kabsch, which is identically 0).
+- `seed_sweep_eval` perturbs the sampling prior (midpoint + mean-removed
+  Gaussian noise, `prior_override`) and is diagnostic only; the graph/features
+  keep the unperturbed midpoint prior.

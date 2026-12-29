@@ -234,6 +234,7 @@ def widen_leftnet_state_dict(
     matched = 0
     resized = 0
     new_elements = 0
+    replaced = 0
     for key, value in old_model_state.items():
         if key in ("embedding.weight", "neighbor_emb.embedding.weight"):
             w = _remap_in_hidden(value, new_embed_dim, new_condition_nf, old_embed_dim, old_condition_nf, is_weight=True)
@@ -257,14 +258,17 @@ def widen_leftnet_state_dict(
             new_elements += int(b.numel() - value.numel())
             resized += 1
         elif key in ("radial_emb.means", "radial_emb.betas") and new_rbf_state is not None:
+            # Replaced by the new linear RBF buffers: NOT preserved pretrained
+            # weights (192 buffer elements for Arm 2/3).
             new_state[key] = new_rbf_state[key].clone()
-            matched += int(value.numel())
+            replaced += int(value.numel())
         else:
             new_state[key] = value.clone()
             matched += int(value.numel())
     stats = {
         "matched_elements": int(matched),
         "new_elements": int(new_elements),
+        "replaced_buffer_elements": int(replaced),
         "resized_tensors": int(resized),
         "old_embed_dim": int(old_embed_dim),
         "new_embed_dim": int(new_embed_dim),
@@ -368,4 +372,5 @@ def summarize_transfer(report: Dict[str, Any]) -> Dict[str, Any]:
         "model_matched_elements": report["model"]["matched_elements"],
         "model_resized_tensors": report["model"]["resized_tensors"],
         "model_new_elements": report["model"]["new_elements"],
+        "model_replaced_buffer_elements": report["model"].get("replaced_buffer_elements", 0),
     }

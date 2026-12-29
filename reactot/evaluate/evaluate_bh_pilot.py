@@ -41,6 +41,7 @@ import numpy as np
 import torch
 
 from reactot.dataset.bh_rtp_ts1x import ProcessedBHRTPTS1x
+import reactot.diffusion._utils as _diffusion_utils
 from reactot.evaluate.bh_eval_metrics import (
     EVALUATION_DEFAULTS,
     evaluate_prediction,
@@ -115,27 +116,43 @@ def sample_batch_positions(
     noise_seed: Optional[int] = None,
     noise_sigma: float = 0.0,
 ) -> np.ndarray:
-    """Return predicted TS positions ``[n_atoms_in_batch, 3]`` (float64) for one batch."""
+    """Return predicted TS positions ``[n_atoms_in_batch, 3]`` (float64) for one batch.
+
+    With ``noise_seed`` set, the sampling prior is the midpoint
+    ``(r_pos + p_pos) / 2`` plus per-reaction mean-removed Gaussian noise of
+    std ``noise_sigma`` (a diagnostic seed sweep). The graph and the feature
+    tensors keep using the unperturbed midpoint prior.
+    """
     ddpm = module.ddpm
     device = representations[0]["pos"].device
     ddpm.opt = _EvalOpt(solver=str(eval_cfg.get("solver", "ddpm")))
     ddpm._opt = ddpm.opt
 
-    # Prior x1 = (r_pos + p_pos) / 2 (same as EnSB.sample_batch with mapping_initial="RP")
-    r_pos = representations[0]["pos"]
-    p_pos = representations[2]["pos"]
-    x1 = 0.5 * (r_pos + p_pos)
+    prior_override = None
     if noise_seed is not None and noise_sigma > 0.0:
+        r_pos = representations[0]["pos"]
+        p_pos = representations[2]["pos"]
+        x1 = 0.5 * (r_pos + p_pos)
         generator = torch.Generator(device=device).manual_seed(int(noise_seed))
-        x1 = x1 + noise_sigma * torch.randn(x1.shape, generator=generator, device=device, dtype=x1.dtype)
+        noise = noise_sigma * torch.randn(x1.shape, generator=generator, device=device, dtype=x1.dtype)
+        # remove the per-reaction mean (same projection as the prior itself)
+        mask = representations[self_idx(module)]["mask"]
+        prior_override = _diffusion_utils.remove_mean_batch(x1 + noise, mask)
     nfe = int(eval_cfg["nfe"])
     ot_ode = bool(eval_cfg["ot_ode"])
+    r_pos = representations[0]["pos"]
+    p_pos = representations[2]["pos"]
     xs, _pred_x0 = ddpm.sample(
-        x1, representations, conditions, clip_denoise=True, nfe=nfe, log_count=1,
-        verbose=False, ot_ode=ot_ode,
+        0.5 * (r_pos + p_pos), representations, conditions, clip_denoise=True, nfe=nfe, log_count=1,
+        verbose=False, ot_ode=ot_ode, prior_override=prior_override,
     )
     final = xs[:, 0, ...] if xs.ndim == 3 else xs[..., 0]
     return final.detach().float().cpu().numpy().astype(np.float64)
+
+
+def self_idx(module: SBModule) -> int:
+    """The generated fragment index (``EnSB.idx``, 1 = TS)."""
+    return int(getattr(module.ddpm, "idx", 1))
 
 
 def _batch_metadata(dataset: ProcessedBHRTPTS1x, indices: Sequence[int]) -> List[Dict[str, Any]]:
@@ -198,10 +215,7 @@ def evaluate_split(
         raise ValueError(f"checkpoint process_type={module.process_type!r} is not BHRTP")
     module = module.to(device).eval()
 
-    dataset = ProcessedBHRTPTS1x(
-        data_dir=data_directory, split=split, include_non_clean=False,
-        swapping_react_prod=False, z_feature_mode="scaled", z_feature_scale=53.0,
-    )
+    dataset = make_eval_dataset(module, data_directory, split)
     edge_budget = int(module.training_config.get("sampler_config", {}).get("max_num", 150000))
     batches = make_eval_batches(dataset, graph_config, edge_budget)
 
@@ -335,15 +349,32 @@ def _run_one_reaction_at_a_time(module: SBModule, dataset, eval_cfg: Dict[str, A
     return np.concatenate(outs, axis=0)
 
 
+def make_eval_dataset(module: SBModule, data_directory: str, split: str) -> ProcessedBHRTPTS1x:
+    """Build the clean eval dataset using the checkpoint's own feature config.
+
+    ``z_feature_mode`` / ``z_feature_scale`` are read from the checkpoint's
+    ``training_config``; no hardcoded defaults.
+    """
+    tc = module.training_config or {}
+    if "z_feature_mode" not in tc:
+        raise ValueError("checkpoint training_config has no z_feature_mode; refusing to guess the feature layout")
+    return ProcessedBHRTPTS1x(
+        data_dir=data_directory, split=split, include_non_clean=False,
+        swapping_react_prod=False,
+        z_feature_mode=str(tc["z_feature_mode"]),
+        z_feature_scale=float(tc.get("z_feature_scale", 53.0)),
+    )
+
+
 def determinism_check(checkpoint_path: str, data_directory: str, split: str = "test",
                       overrides: Optional[Dict[str, Any]] = None, max_reactions: int = 4,
                       device: str = "cuda") -> Dict[str, Any]:
-    """Two identical deterministic 1-shot solves must be bit-identical (one reaction per batch)."""
+    """Two identical deterministic 1-shot solves must be identical (one reaction per batch)."""
     module = SBModule.load_from_checkpoint(checkpoint_path, map_location="cpu")
     _require_graph_config(module)
     eval_cfg = resolve_evaluation_config(module, overrides)
     module = module.to(device).eval()
-    dataset = ProcessedBHRTPTS1x(data_dir=data_directory, split=split, include_non_clean=False)
+    dataset = make_eval_dataset(module, data_directory, split)
     n = min(max_reactions, len(dataset))
     out1 = _run_one_reaction_at_a_time(module, dataset, eval_cfg, n)
     out2 = _run_one_reaction_at_a_time(module, dataset, eval_cfg, n)
@@ -361,19 +392,22 @@ def determinism_check(checkpoint_path: str, data_directory: str, split: str = "t
 
 def repaint_resamplings_eval(checkpoint_path: str, data_directory: str, split: str = "test",
                              overrides: Optional[Dict[str, Any]] = None, device: str = "cuda",
-                             max_reactions: int = 4) -> Dict[str, Any]:
-    """Secondary: 5-resampling Repaint loop over the same deterministic solve.
+                             max_reactions: Optional[int] = None) -> Dict[str, Any]:
+    """Secondary: N-resampling Repaint loop over the same deterministic solve.
 
-    EnSB has no repaint noise: each resampling restarts the deterministic solve
-    from the same midpoint prior. We run it to confirm the output is unchanged
-    (max abs difference vs 1-shot) and report the difference explicitly.
+    Upstream ``resamplings``/``jump_length`` is the Repaint back-jump schedule.
+    EnSB sampling has no stochastic repaint noise (the prior is the deterministic
+    midpoint ``(r+p)/2`` and the ODE path is deterministic), so each resampling
+    re-runs the same deterministic solve. This function runs the ``r``-resampling
+    loop over the clean split (all reactions unless ``max_reactions`` is given)
+    and reports the max absolute difference vs the single 1-shot solve.
     """
     module = SBModule.load_from_checkpoint(checkpoint_path, map_location="cpu")
     _require_graph_config(module)
     eval_cfg = resolve_evaluation_config(module, overrides)
     module = module.to(device).eval()
-    dataset = ProcessedBHRTPTS1x(data_dir=data_directory, split=split, include_non_clean=False)
-    n = min(max_reactions, len(dataset))
+    dataset = make_eval_dataset(module, data_directory, split)
+    n = len(dataset) if max_reactions is None else min(max_reactions, len(dataset))
     one = _run_one_reaction_at_a_time(module, dataset, eval_cfg, n)
     r = int(eval_cfg.get("repaint_resamplings", eval_cfg.get("resamplings", 5)))
     max_diff = 0.0
@@ -384,6 +418,7 @@ def repaint_resamplings_eval(checkpoint_path: str, data_directory: str, split: s
         "n_reactions_checked": n,
         "resamplings": r,
         "jump_length": int(eval_cfg.get("repaint_jump_length", eval_cfg.get("jump_length", 5))),
+        "method": "deterministic EnSB: resamplings re-run the same deterministic solve (no repaint noise)",
         "max_abs_difference_vs_1shot": max_diff,
         "identical_to_1shot": bool(max_diff == 0.0),
         "numerically_identical_to_1shot": bool(max_diff < 1e-2),
@@ -398,7 +433,7 @@ def seed_sweep_eval(checkpoint_path: str, data_directory: str, split: str = "tes
     _require_graph_config(module)
     eval_cfg = resolve_evaluation_config(module, overrides)
     module = module.to(device).eval()
-    dataset = ProcessedBHRTPTS1x(data_dir=data_directory, split=split, include_non_clean=False)
+    dataset = make_eval_dataset(module, data_directory, split)
     n = min(8, len(dataset))
     metas = _batch_metadata(dataset, list(range(n)))
     all_draws = []
@@ -412,6 +447,14 @@ def seed_sweep_eval(checkpoint_path: str, data_directory: str, split: str = "tes
             start = end
         all_draws.append(rmsds)
     arr = np.array(all_draws)  # [draws, n]
+    # the unperturbed 1-shot prediction for reference (must differ from the noise draws)
+    clean = _run_one_reaction_at_a_time(module, dataset, eval_cfg, n)
+    clean_rmsds = []
+    start = 0
+    for meta in metas:
+        end = start + meta["n_atoms"]
+        clean_rmsds.append(kabsch_rmsd_elementwise(clean[start:end], meta["ts_pos"]))
+        start = end
     return {
         "diagnostic_only": True,
         "n_reactions_checked": n,
@@ -419,6 +462,8 @@ def seed_sweep_eval(checkpoint_path: str, data_directory: str, split: str = "tes
         "noise_sigma": noise_sigma,
         "per_draw_mean_rmsd": [float(v) for v in arr.mean(axis=1)],
         "best_of_k_mean_rmsd": float(arr.min(axis=0).mean()),
+        "clean_1shot_mean_rmsd": float(np.mean(clean_rmsds)),
+        "draw_spread_across_seeds": float(np.max(arr, axis=0).mean() - np.min(arr, axis=0).mean()),
     }
 
 

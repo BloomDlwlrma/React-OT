@@ -60,7 +60,7 @@ EVALUATION_DEFAULTS: Dict[str, object] = {
     # Kabsch RMSD metric naming
     "use_permutation_search": False,
     # Pd coordination / bond gates (calibrated on the real pilot TS)
-    "pd_coordination_ratio": 1.25,
+    "pd_coordination_ratio": 1.45,
     "pd_bond_tolerance_angstrom": 0.35,
     # Clash gate
     "clash_distance_threshold": 0.8,
@@ -103,6 +103,20 @@ def kabsch_rmsd_elementwise(pred: np.ndarray, target: np.ndarray) -> float:
     rot = vt.T @ d @ u.T
     aligned = pred_c @ rot.T
     return float(np.sqrt(np.mean(np.sum((aligned - target_c) ** 2, axis=1))))
+
+
+def kabsch_align_points(pred: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """Apply the proper-rotation Kabsch transform of ``pred`` onto ``target`` to ``pred``."""
+    pred = np.asarray(pred, dtype=np.float64)
+    target = np.asarray(target, dtype=np.float64)
+    pred_c = pred - pred.mean(axis=0, keepdims=True)
+    target_c = target - target.mean(axis=0, keepdims=True)
+    cov = pred_c.T @ target_c
+    u, _, vt = np.linalg.svd(cov)
+    det = np.linalg.det(vt.T @ u.T)
+    d = np.diag([1.0, 1.0, 1.0 if det >= 0 else -1.0])
+    rot = vt.T @ d @ u.T
+    return pred_c @ rot.T + target.mean(axis=0, keepdims=True)
 
 
 def pairwise_distances(coords: np.ndarray) -> np.ndarray:
@@ -193,26 +207,26 @@ def pd_coordination_gate(
     ref_coords: np.ndarray,
     atomic_numbers: np.ndarray,
     dative_edges: Sequence[Tuple[int, int]],
-    ratio: float = 1.25,
+    ratio: float = 1.45,
 ) -> Tuple[bool, Dict[str, float]]:
     """Pd coordination sphere gate: all reference Pd-donor contacts must persist in pred.
 
     For every ``[donor, Pd]`` edge in the reference ``dative_edges_json`` the
-    predicted distance must satisfy
-    ``dist_pred(Pd, donor) <= ratio * DATIVE_BOND_MAX_RATIO * (r_d + r_Pd)``.
-    Returns ``(passed, details)``.
+    predicted distance must satisfy ``dist_pred(Pd, donor) <= ratio * (r_d + r_Pd)``
+    (Cordero covalent radii; ratio is the single overall multiplier, default
+    1.45 = the builder donor-Pd scale, calibrated: the reference clean TS
+    contacts have max ratio 1.3697). Returns ``(passed, details)``.
     """
     z = np.asarray(atomic_numbers)
     edges = [(int(a), int(b)) for a, b in dative_edges]
     if not edges:
         return True, {"n_pd_contacts": 0, "max_pred_distance": float("nan")}
     dist = pairwise_distances(pred_coords)
-    pd_idx = [b if z[b] == 46 else a for a, b in edges]
     max_allowed = 0.0
     worst = 0.0
     ok = True
     for a, b in edges:
-        cutoff = ratio * _DATIVE_BOND_MAX_RATIO * (covalent_radius(z[a]) + covalent_radius(z[b]))
+        cutoff = ratio * (covalent_radius(z[a]) + covalent_radius(z[b]))
         d = float(dist[a, b])
         worst = max(worst, d)
         max_allowed = max(max_allowed, cutoff)
@@ -273,8 +287,13 @@ def evaluate_prediction(
         kabsch_rmsd_elementwise(pred[center_mask], ref[center_mask]) if center_mask.any() else float("nan")
     )
     if pd_mask.any():
-        pd_idx = int(np.where(pd_mask)[0][0])
-        rmsd_pd = kabsch_rmsd_elementwise(pred[pd_mask], ref[pd_mask])
+        pd_idx = np.where(pd_mask)[0][0]
+        # Displacement of the Pd atom under the all-atom Kabsch alignment (a
+        # 1-atom Kabsch would always center the single Pd to the origin and
+        # return 0). This measures how far the generated Pd sits from the
+        # reference Pd after fitting the generated TS onto the reference TS.
+        aligned_pred = kabsch_align_points(pred, ref)
+        rmsd_pd = float(np.linalg.norm(aligned_pred[pd_idx] - ref[pd_idx]))
     else:
         rmsd_pd = float("nan")
 
