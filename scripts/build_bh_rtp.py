@@ -1459,17 +1459,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"[{done}/{len(tasks)}] {res['conformer_id']} {res['status']} {res.get('summary', {})}", flush=True)
 
     wall_total = time.time() - t_start
-    if args.resume or args.assemble_only or True:
-        manifest = assemble(output_dir, records, params, wall_total)
-        print(f"[build_bh_rtp] assembled: complete={manifest['counts']['complete_rows']} / total={manifest['counts']['total_rows']} "
-              f"clean={manifest['counts']['clean_rows']} excluded_non_clean={manifest['counts']['excluded_non_clean_rows']} "
-              f"in {wall_total:.1f}s -> {output_dir}", flush=True)
-        for cls, stats in manifest["counts"]["by_class"].items():
-            print(f"  {cls}: total={stats['total']} complete={stats['complete']} clean={stats['clean']} "
-                  f"recovery={stats['recovery_rate']:.2%} clean_rate={stats['clean_rate']:.2%} "
-                  f"R(pushoff={stats['r_pushoff']}, restrained={stats['r_restrained_fallback']}, weak={stats.get('r_restrained_weak', 0)}, failed={stats['r_failed']}) "
-                  f"P(pushoff={stats['p_pushoff']}, restrained={stats['p_restrained_fallback']}, weak={stats.get('p_restrained_weak', 0)}, failed={stats['p_failed']})", flush=True)
-        print(f"  clean_by_split={manifest['clean_policy']['clean_counts_by_split']}", flush=True)
+    manifest = assemble(output_dir, records, params, wall_total)
+    print(f"[build_bh_rtp] assembled: complete={manifest['counts']['complete_rows']} / total={manifest['counts']['total_rows']} "
+          f"clean={manifest['counts']['clean_rows']} excluded_non_clean={manifest['counts']['excluded_non_clean_rows']} "
+          f"in {wall_total:.1f}s -> {output_dir}", flush=True)
+    for cls, stats in manifest["counts"]["by_class"].items():
+        print(f"  {cls}: total={stats['total']} complete={stats['complete']} clean={stats['clean']} "
+              f"recovery={stats['recovery_rate']:.2%} clean_rate={stats['clean_rate']:.2%} "
+              f"R(pushoff={stats['r_pushoff']}, restrained={stats['r_restrained_fallback']}, weak={stats.get('r_restrained_weak', 0)}, failed={stats['r_failed']}) "
+              f"P(pushoff={stats['p_pushoff']}, restrained={stats['p_restrained_fallback']}, weak={stats.get('p_restrained_weak', 0)}, failed={stats['p_failed']})", flush=True)
+    print(f"  clean_by_split={manifest['clean_policy']['clean_counts_by_split']}", flush=True)
     return 0
 
 

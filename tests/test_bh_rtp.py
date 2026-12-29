@@ -320,15 +320,47 @@ def test_default_loader_returns_only_clean_rows():
     assert default_train_ids.isdisjoint(weak_train_ids)
 
 
-def test_failed_bhe_row_excluded():
-    diag_test = ProcessedBHRTP(data_dir=DATA_DIR, split="test", include_non_clean=True)
-    all_rows = diag_test.rows
-    failed = [r for r in all_rows if not r["is_double_ended_complete"] or "failed" in (r["endpoint_source_r"], r["endpoint_source_p"])]
-    # Only the single failed BHE-TS record is excluded by the same policy; check no loader returns it.
+def test_failed_bhe_row_excluded(rows):
+    """The single failed BHE-TS row lives in train and is never returned by any split loader."""
+    failed = [
+        r for r in rows
+        if (not r["is_double_ended_complete"])
+        or ("failed" in (r["endpoint_source_r"], r["endpoint_source_p"]))
+    ]
+    assert len(failed) == 1, [(r["reaction_id"], r["split"]) for r in failed]
+    assert failed[0]["reaction_id"] == "bh_g09361_BHE-TS_035"
+    assert failed[0]["split"] == "train"
+    failed_ids = {failed[0]["reaction_id"]}
     for split in ("train", "val", "test"):
         ds = ProcessedBHRTP(data_dir=DATA_DIR, split=split)
         ids = {r["reaction_id"] for r in ds.rows}
-        assert ids.isdisjoint({r["reaction_id"] for r in failed})
+        assert ids.isdisjoint(failed_ids), split
+        # Diagnostics mode skips the unindexable (coord_split_idx < 0) failed row too.
+        diag = ProcessedBHRTP(data_dir=DATA_DIR, split=split, include_non_clean=True)
+        assert all(int(r["coord_split_idx"]) >= 0 for r in diag.rows), split
+        assert {r["reaction_id"] for r in diag.rows}.isdisjoint(failed_ids), split
+
+
+def test_coord_split_idx_guard(rows, monkeypatch):
+    """coord_split_idx < 0 rows are never silently indexed (skip on load, raise on _slice)."""
+    failed = [r for r in rows if int(r["coord_split_idx"]) < 0]
+    assert len(failed) == 1 and failed[0]["reaction_id"] == "bh_g09361_BHE-TS_035"
+    # Diagnostics loader skips the unindexable row: every remaining train row is indexable.
+    diag_train = ProcessedBHRTP(data_dir=DATA_DIR, split="train", include_non_clean=True)
+    assert len(diag_train) == 1641
+    assert all(int(r["coord_split_idx"]) >= 0 for r in diag_train.rows)
+    assert failed[0]["reaction_id"] not in {r["reaction_id"] for r in diag_train.rows}
+    # Every returned sample has the same positive atom count across R/TS/P.
+    last = diag_train[len(diag_train) - 1]
+    assert int(last["size_0"]) == int(last["size_1"]) == int(last["size_2"]) > 0
+    # Direct _slice call with a negative index must raise (never wrap to ptr[-1]).
+    row_neg = {"reaction_id": "bh_g09361_BHE-TS_035", "coord_split_idx": -1}
+    with pytest.raises(ValueError):
+        diag_train._slice(row_neg)
+    # The default clean loader never includes the failed row in any split.
+    for split in ("train", "val", "test"):
+        ds = ProcessedBHRTP(data_dir=DATA_DIR, split=split)
+        assert failed[0]["reaction_id"] not in {r["reaction_id"] for r in ds.rows}
 
 
 def test_dep_charged_condition_rows():

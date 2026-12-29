@@ -77,13 +77,15 @@ TS_CLASS_TO_TEMPLATE: Dict[str, str] = {
     "BHE-TS": "amido",
 }
 
-# Element symbols allowed in each TS class (data-verified per-class vocabulary).
+# Element symbols present in each TS class, derived from the full upstream
+# 2,193-seed bh-pilot TS population (units_records.jsonl `symbols_input_order`).
+# Every class except BHE-TS contains all 12 elements; BHE-TS has 11 (no iodine).
 BH_TS_CLASS_ELEMENT_SYMBOLS: Dict[str, List[str]] = {
-    "OA-TS": ["H", "C", "N", "O", "F", "P", "Cl", "Br", "I", "Pd"],
-    "RE-TS": ["H", "C", "N", "O", "F", "Si", "P", "Cl", "Br", "Pd"],
-    "DEP-TS-MTBD": ["H", "C", "N", "O", "F", "P", "Cl", "Br", "Pd"],
-    "DEP-TS-tBuO": ["H", "C", "N", "O", "F", "P", "Cl", "Br", "Pd"],
-    "BHE-TS": ["H", "C", "N", "O", "F", "Si", "P", "Cl", "Br", "Pd"],
+    "OA-TS": ["H", "C", "N", "O", "F", "Si", "P", "S", "Cl", "Br", "Pd", "I"],
+    "RE-TS": ["H", "C", "N", "O", "F", "Si", "P", "S", "Cl", "Br", "Pd", "I"],
+    "DEP-TS-MTBD": ["H", "C", "N", "O", "F", "Si", "P", "S", "Cl", "Br", "Pd", "I"],
+    "DEP-TS-tBuO": ["H", "C", "N", "O", "F", "Si", "P", "S", "Cl", "Br", "Pd", "I"],
+    "BHE-TS": ["H", "C", "N", "O", "F", "Si", "P", "S", "Cl", "Br", "Pd"],
 }
 
 # Conditioning vector layout (condition_nf = 6).
@@ -202,7 +204,10 @@ class ProcessedBHRTP(Dataset):
         ``endpoint_source_r`` / ``endpoint_source_p`` in
         ``{"pushoff", "restrained_fallback"}``).  Rows whose endpoint came from
         ``restrained_weak`` or is ``failed`` are excluded from training
-        consumption.  Set ``True`` for diagnostics only.
+        consumption.  Set ``True`` for diagnostics only.  Even with
+        ``include_non_clean=True``, rows that have no stored coordinates
+        (``coord_split_idx < 0``, e.g. the single failed BHE-TS row) are skipped
+        and never indexed.
     max_reactions:
         Optional cap on the number of reactions loaded (useful for smoke tests).
     """
@@ -259,6 +264,11 @@ class ProcessedBHRTP(Dataset):
         for row in table.to_pylist():
             if row["split"] != split:
                 continue
+            # Rows without stored coordinates (coord_split_idx < 0, e.g. the single
+            # failed BHE-TS record) are not indexable in the split npz and are never
+            # exposed by the dataset, even with include_non_clean=True.
+            if int(row["coord_split_idx"]) < 0:
+                continue
             if not include_non_clean and not self.is_clean_row(row):
                 continue
             self.rows.append(row)
@@ -290,6 +300,13 @@ class ProcessedBHRTP(Dataset):
 
     def _slice(self, row: Dict[str, Any]):
         idx = int(row["coord_split_idx"])
+        if idx < 0:
+            raise ValueError(
+                f"reaction {row.get('reaction_id')!r} has no stored coordinates (coord_split_idx={idx}); "
+                "incomplete rows cannot be indexed"
+            )
+        if idx + 1 >= len(self.ptr):
+            raise IndexError(f"coord_split_idx {idx} out of range for split array of {len(self.ptr) - 1} reactions")
         start, end = int(self.ptr[idx]), int(self.ptr[idx + 1])
         return start, end
 
